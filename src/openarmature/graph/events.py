@@ -498,10 +498,10 @@ class LlmCompletionEvent:
       before any request was sent carries the caller's list.
       Non-nullable; empty list when the call had no history. Inline
       image bytes are redacted before population (see the comment
-      block above for the redaction contract). Thinking blocks on
-      assistant messages appear here with their text even when the
-      provider strips them from the request; their signatures and
-      redacted data do not.
+      block above for the redaction contract). Thinking and
+      redacted-thinking blocks on assistant messages appear here as
+      they are, signatures and redacted data included, even when the
+      provider strips them from the request.
     - ``output_content``: the text of the response's assistant
       message: its content string, or its text blocks joined when
       the content is a block list, without any thinking. ``None``

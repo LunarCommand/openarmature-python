@@ -804,9 +804,9 @@ This surfaces four attributes:
 - `openarmature.llm.input.messages`: JSON-encoded message array
   (the spec §3 message shape: `{role, content, tool_calls?, …}`), as
   sent, so on the schema-directive fallback it includes the directive.
-  Thinking blocks on assistant messages keep their text here even
-  when the provider strips them from the request; their signatures
-  and redacted data are left out.
+  Thinking and redacted-thinking blocks on assistant messages appear
+  here as they are, signatures and redacted data included, even when
+  the provider strips them from the request.
 - `openarmature.llm.output.content`: the assistant's response
   text: the content string verbatim, or the text blocks joined when
   the content is a block list, without any thinking. Omitted when
