@@ -45,9 +45,8 @@ def serialize_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     kept. A URL image passes through unchanged.
 
     An assistant message whose content is a block list renders block by
-    block. A thinking block keeps its text and drops its signature, and a
-    redacted-thinking block renders as its type alone: both tokens are opaque
-    and mean something only to the provider that issued them.
+    block, each block with all its fields: a thinking block's signature and a
+    redacted-thinking block's data are kept.
     """
     out: list[dict[str, Any]] = []
     for msg in messages:
@@ -100,10 +99,15 @@ def _assistant_content(content: str | list[AssistantContentBlock]) -> str | list
         match block:
             case TextBlock():
                 rendered.append({"type": "text", "text": block.text})
+            # graph-engine §6: input_messages carries the §3 message shape, and
+            # inline image bytes are the only redaction it names.
             case ThinkingBlock():
-                rendered.append({"type": "thinking", "text": block.text})
+                thinking: dict[str, Any] = {"type": "thinking", "text": block.text}
+                if block.signature is not None:
+                    thinking["signature"] = block.signature
+                rendered.append(thinking)
             case RedactedThinkingBlock():
-                rendered.append({"type": "redacted_thinking"})
+                rendered.append({"type": "redacted_thinking", "data": block.data})
             case _:
                 assert_never(block)
     return rendered

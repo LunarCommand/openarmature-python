@@ -358,11 +358,14 @@ of:
   - **The request as sent.** `input_messages`, `request_params` and
     `request_extras` describe the request the reported outcome came
     from. Messages your mapping rewrote, such as a schema directive,
-    appear as sent. If your provider retries inside one call, the
-    call's event describes the last attempt's request. A call you
-    reject before sending carries the caller's messages and a `None`
-    `structured_output_path`. A request whose connection never opened
-    was not sent either, so its events also carry a `None` path.
+    appear as sent. The exception is thinking and redacted-thinking
+    blocks your mapping drops: they stay in `input_messages`, so
+    serialize the messages before you strip them. If your provider
+    retries inside one call, the call's event describes the last
+    attempt's request. A call you reject before sending carries the
+    caller's messages and a `None` `structured_output_path`. A request
+    whose connection never opened was not sent either, so its events
+    also carry a `None` path.
 
   Inline image bytes MUST be redacted in the provider's
   serialization step before reaching the typed event's

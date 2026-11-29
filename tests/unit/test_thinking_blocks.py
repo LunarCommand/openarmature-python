@@ -106,13 +106,17 @@ def test_thinking_alone_goes_out_as_empty_content_without_error() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_input_messages_keep_the_reasoning_text_and_drop_the_tokens() -> None:
-    [rendered] = serialize_messages([AssistantMessage(content=[_THOUGHT, _REDACTED, TextBlock(text="42.")])])
+def test_input_messages_carry_the_blocks_with_their_tokens() -> None:
+    unsigned = ThinkingBlock(text="And again.")
+    [rendered] = serialize_messages(
+        [AssistantMessage(content=[_THOUGHT, unsigned, _REDACTED, TextBlock(text="42.")])]
+    )
     assert rendered == {
         "role": "assistant",
         "content": [
-            {"type": "thinking", "text": "Let me reason."},
-            {"type": "redacted_thinking"},
+            {"type": "thinking", "text": "Let me reason.", "signature": "sig-abc"},
+            {"type": "thinking", "text": "And again."},
+            {"type": "redacted_thinking", "data": "opaque-blob"},
             {"type": "text", "text": "42."},
         ],
     }

@@ -730,10 +730,12 @@ provider drops the thinking and redacted-thinking blocks before
 sending and keeps the text. `OpenAIProvider` sends the remaining text
 blocks as one string, joined without separators.
 
-On the typed LLM events, `input_messages` renders a thinking block as
-its type and text and a redacted-thinking block as its type alone,
-leaving out the provider's tokens. `output_content` is the reply's
-text blocks joined, without the reasoning.
+On the typed LLM events, `input_messages` carries thinking and
+redacted-thinking blocks as they are, signatures and redacted data
+included. The tokens are opaque and can be large; the observers'
+payload settings apply to them as to any message content.
+`output_content` is the reply's text blocks joined, without the
+reasoning.
 
 ## Routing on parsed fields
 
