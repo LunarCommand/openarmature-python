@@ -123,6 +123,8 @@ class LlmProviderExpected(_ForbidExtras):
     # reader checks against. Typed ``dict[str, bool]`` (not ``Any``) so a machine
     # assertion mis-filed under ``invariants`` (a nested dict) is still rejected.
     invariants: dict[str, bool] | None = None
+    # The caller's message list is unchanged after the call returns.
+    caller_messages_unmodified: bool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +149,13 @@ class PipelineUtilitiesExpected(_ForbidExtras):
     observer_event_invariants: dict[str, Any] | None = None
     # Singular form used by 015 — assert one specific event shape.
     expected_observer_event: dict[str, Any] | None = None
+    # Keys that event must lack (006).
+    expected_observer_event_absent_keys: list[str] | None = None
+    # The messages the failure-isolation `on_caught: record` callback
+    # received, in order (062).
+    on_caught_calls: list[dict[str, Any]] | None = None
+    # How many times the case's single flaky node body ran (009, 016).
+    flaky_call_count: int | None = None
     # Failure-isolation event (proposal 0050 §6.3, fixtures 058-063).
     expected_failure_isolation_event: dict[str, Any] | None = None
     # 060 negative case: assert NO failure-isolation event fired.
@@ -196,7 +205,6 @@ class ObservabilityExpected(_ForbidExtras):
     span_tree_private: list[dict[str, Any]] | None = None
     span_tree_global: list[dict[str, Any]] | None = None
     traces: list[dict[str, Any]] | None = None
-    parent_trace: dict[str, Any] | None = None
     detached_trace_count: int | None = None
     # Logs Bridge (fixture 010).
     log_records: list[dict[str, Any]] | None = None
@@ -262,6 +270,9 @@ _PIPELINE_UTILITIES_KEYS = frozenset(
         "no_failure_isolation_event",
         "expected_attempt_events",
         "recoverable_state",
+        "expected_observer_event_absent_keys",
+        "on_caught_calls",
+        "flaky_call_count",
     }
 )
 _OBSERVABILITY_KEYS = frozenset(
@@ -270,7 +281,6 @@ _OBSERVABILITY_KEYS = frozenset(
         "span_tree_private",
         "span_tree_global",
         "traces",
-        "parent_trace",
         "detached_trace_count",
         "log_records",
         "no_global_provider_spans",

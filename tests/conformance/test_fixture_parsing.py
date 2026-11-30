@@ -165,6 +165,63 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "llm-provider/053-cross-provider-signature-strip": (
         "Gemini provider not implemented (0038 not-yet in conformance.toml)"
     ),
+    # Proposal 0128 (spec v0.121.0): the Anthropic, Gemini and streaming
+    # fixtures use response and stream shapes the parser doesn't model yet.
+    "llm-provider/084-anthropic-stream-text": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/085-anthropic-stream-tool-input": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/086-anthropic-stream-thinking": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/087-anthropic-stream-unmodeled-events": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/088-anthropic-stream-error-event": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/089-gemini-stream-error-chunk": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/090-gemini-stream-text-usage": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/091-gemini-stream-function-call": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/092-gemini-stream-thought-and-signed-parts": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/093-gemini-stream-safety-finish": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/094-gemini-blocked-prompt-atomic": "Gemini provider not implemented (0038 not-yet)",
+    "llm-provider/095-gemini-blocked-prompt-stream": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/096-anthropic-unmodeled-block-atomic": "Anthropic provider not implemented",
+    "llm-provider/097-gemini-unmodeled-part": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/098-anthropic-stream-truncated": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/099-gemini-stream-truncated": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "llm-provider/100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
+    "llm-provider/101-gemini-empty-structured-output-no-reask": (
+        "Gemini provider not implemented (0038 not-yet)"
+    ),
+    "llm-provider/102-anthropic-refusal-atomic": "Anthropic provider not implemented",
+    "llm-provider/103-anthropic-refusal-streamed": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "llm-provider/104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
+    "llm-provider/105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
+    "llm-provider/106-anthropic-foreign-empty-signed-text": "Anthropic provider not implemented",
     # Proposal 0040 (open-span metadata update) — task #22 implements
     # the §6 augmentation-event mechanism + un-defers 029/030 + 034.
     # Fixture 034 lands in the Langfuse-specific harness directly

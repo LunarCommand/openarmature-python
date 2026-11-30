@@ -148,8 +148,9 @@ class FlakyByIndexSpec(_AllowExtras):
     - ``fail_count_per_idx`` (int) — every index fails this many attempts
       before succeeding.
 
-    Both come with ``category`` (transient category) and ``success_compute``
-    (the success state shape).
+    ``category`` (the transient category) applies to ``fail_count_per_idx``
+    only; ``fail_when_idx`` raises an uncategorized error. Both take
+    ``success_compute`` (the success state shape).
     """
 
     fail_when_idx: int | None = None
@@ -171,11 +172,12 @@ class FlakyPerIndexSpec(_AllowExtras):
       rolls forward verbatim without re-running.
 
     Both forms share ``success_compute`` for the success-path state
-    update.
+    update, and the optional ``category`` each failure carries.
     """
 
     fail_first_run_indices: list[int] | None = None
     always_fail_indices: list[int] | None = None
+    category: str | None = None
     success_compute: dict[str, Any]
 
 
@@ -652,9 +654,9 @@ class FailureIsolationMiddleware(_AllowExtras):
     event_name: str
     # Optional ``{matches_category: <category>}`` predicate (fixture 060).
     predicate: dict[str, Any] | None = None
-    # Optional on_caught hook
-    # ``{kind, increment_field, capture_message_field}`` (fixture 062).
-    on_caught: dict[str, Any] | None = None
+    # Optional ``on_caught: record`` (fixture 062): the adapter's recording
+    # callback, read back through ``on_caught_calls``.
+    on_caught: Literal["record"] | None = None
 
 
 MiddlewareSpec = Annotated[

@@ -39,6 +39,7 @@ from openarmature.graph import (
     State,
     SubgraphNode,
     append,
+    classify_cause_chain,
     concat_flatten,
     last_write_wins,
     merge,
@@ -158,36 +159,19 @@ def _make_update_fn(
     return fn
 
 
-_RAISES_EXCEPTION_KINDS: dict[str, type[Exception]] = {
-    "ValueError": ValueError,
-    "RuntimeError": RuntimeError,
-    "TypeError": TypeError,
-    "KeyError": KeyError,
-}
-
-
 def _make_raising_fn(
     node_name: str,
-    raises_spec: str | Mapping[str, Any],
+    message: str,
     trace: list[str],
+    category: str | None = None,
 ) -> Callable[[Any], Awaitable[Mapping[str, Any]]]:
-    # Two shapes: a bare message string (fixture 006) raises RuntimeError;
-    # a ``{message, exception_kind}`` dict (fixture 063) raises the named
-    # exception type with that message (an uncategorized error, so a
-    # wrapping failure-isolation event reports a null category).
-    if isinstance(raises_spec, Mapping):
-        message = str(raises_spec.get("message", ""))
-        kind = str(raises_spec.get("exception_kind", "RuntimeError"))
-        if kind not in _RAISES_EXCEPTION_KINDS:
-            raise ValueError(f"unsupported raises exception_kind: {kind}")
-        exc_type = _RAISES_EXCEPTION_KINDS[kind]
-    else:
-        message = raises_spec
-        exc_type = RuntimeError
-
+    # conformance-adapter §5.1 `raises`: an uncategorized error with the
+    # message, unless a sibling `error_category` gives it a category.
     async def fn(_state: Any) -> Mapping[str, Any]:
         trace.append(node_name)
-        raise exc_type(message)
+        if category is not None:
+            raise _CategorizedException(message=message, category=category)
+        raise RuntimeError(message)
 
     return fn
 
@@ -342,7 +326,8 @@ def _make_flaky_by_index_fn(
       ``state.idx`` (item value) equals N fails; others succeed. No
       retry logic; this is the collect-policy test seam.
 
-    Both shapes share ``category`` and ``success_compute``.
+    ``category`` applies to ``fail_count_per_idx`` only; both shapes share
+    ``success_compute``.
     """
     from openarmature.observability.correlation import current_fan_out_index_chain  # noqa: PLC0415
 
@@ -364,10 +349,8 @@ def _make_flaky_by_index_fn(
         if fail_when_idx is not None:
             instance_idx = getattr(state, "idx", None)
             if instance_idx == int(fail_when_idx):
-                raise _CategorizedException(
-                    message=f"flaky_by_index fail_when_idx={fail_when_idx}",
-                    category=category,
-                )
+                # §5.1: the deterministic form raises an uncategorized error.
+                raise RuntimeError(f"flaky_by_index fail_when_idx={fail_when_idx}")
         # fail_count_per_idx mode: fail each instance's first N attempts.
         elif fail_count_per_idx is not None:
             instance = current_fan_out_index_chain()
@@ -433,9 +416,9 @@ def _make_flaky_per_index_fn(
     (per proposal-0009 fixture set 048-054):
 
     - ``fail_first_run_indices: [int, ...]`` — instances with these
-      indices fail on the FIRST CALL EVER (the first-run path); all
-      subsequent calls (resume) succeed. The closure tracks "have I
-      ever failed" via a shared flag that flips on the first raise.
+      indices fail on every attempt of the first invocation the body
+      runs in; a later invocation (a resume, which mints a new
+      ``invocation_id``) succeeds.
 
     - ``always_fail_indices: [int, ...]`` — instances with these
       indices fail on EVERY call. Used by collect-mode fixtures (052)
@@ -463,13 +446,19 @@ def _make_flaky_per_index_fn(
 
     fail_first_run_indices = set(cfg.get("fail_first_run_indices") or [])
     always_fail_indices = set(cfg.get("always_fail_indices") or [])
+    category = cast("str | None", cfg.get("category"))
     success_compute = dict(cfg.get("success_compute", {}))
-    # Per-index tracking of which ``fail_first_run_indices`` instances
-    # have already failed once. The earlier single-flag shape failed
-    # only the first index in dispatch order when the list named
-    # multiple indices; per-index tracking matches the directive's
-    # "fail on FIRST CALL EVER" wording.
-    already_failed_indices: set[int] = set()
+
+    # §5.1: each failure carries the optional `category`, and is uncategorized
+    # without one.
+    def failure(message: str) -> Exception:
+        if category is not None:
+            return _CategorizedException(message=message, category=category)
+        return RuntimeError(message)
+
+    # conformance-adapter §5.1: `fail_first_run_indices` fail the first
+    # invocation, so every retry inside it fails too.
+    first_invocation: list[str | None] = []
     traced = [False]
 
     async def fn(state: Any) -> Mapping[str, Any]:
@@ -488,16 +477,11 @@ def _make_flaky_per_index_fn(
         if instance_attempt_recorder is not None:
             instance_attempt_recorder.setdefault(idx, []).append(current_attempt_index())
         if idx in always_fail_indices:
-            raise _CategorizedException(
-                message=f"flaky_per_index({node_name}) always-fail at idx={idx}",
-                category="node_exception",
-            )
-        if idx in fail_first_run_indices and idx not in already_failed_indices:
-            already_failed_indices.add(idx)
-            raise _CategorizedException(
-                message=f"flaky_per_index({node_name}) first-run failure at idx={idx}",
-                category="node_exception",
-            )
+            raise failure(f"flaky_per_index({node_name}) always-fail at idx={idx}")
+        if not first_invocation:
+            first_invocation.append(current_invocation_id())
+        if idx in fail_first_run_indices and current_invocation_id() == first_invocation[0]:
+            raise failure(f"flaky_per_index({node_name}) first-run failure at idx={idx}")
         if success_compute:
             return _resolve_success_compute(success_compute, state)
         return {}
@@ -841,6 +825,52 @@ def _projection_for(node_spec: Mapping[str, Any]) -> ProjectionStrategy[State, S
     return FieldNameMatching[State, State]()
 
 
+# conformance-adapter §5.8 (proposal 0127 §4.1): every raised-error assertion
+# reads the category pipeline-utilities §6.4's classification gives, and falls
+# back to the outermost carrier's own category when no link below has one.
+def raised_error_category(error: BaseException) -> str | None:
+    """The category a raised-error assertion reads: the outermost categorized
+    link below the engine's ``node_exception`` carriers, else the error's own."""
+    if isinstance(error, Exception):
+        category = classify_cause_chain(error).category
+        if category is not None:
+            return category
+    own = getattr(error, "category", None)
+    return own if isinstance(own, str) else None
+
+
+def raised_error_message(error: BaseException) -> str:
+    """The message a raised-error assertion reads: the message of the link
+    :func:`raised_error_category` reads the category from."""
+    # conformance-adapter §5.8 (proposal 0127 §4.1): a case's `message` and
+    # `category` come from the same link.
+    if isinstance(error, Exception):
+        return classify_cause_chain(error).message
+    return str(error)
+
+
+# conformance-adapter §8.4 (proposal 0127 §1.3): a state position compares
+# exactly, except that a list entry written `{}` stands for a record whose shape
+# the spec leaves to the implementation. It matches any non-null entry, and the
+# list still asserts how many there are.
+def state_value_matches(actual: Any, expected: Any) -> bool:
+    """Whether a state value matches what a fixture wrote for it."""
+    if isinstance(expected, list) and isinstance(actual, list):
+        expected_list = cast("list[Any]", expected)
+        actual_list = cast("list[Any]", actual)
+        return len(actual_list) == len(expected_list) and all(
+            a is not None if e == {} else state_value_matches(a, e)
+            for a, e in zip(actual_list, expected_list, strict=True)
+        )
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        expected_map = cast("dict[str, Any]", expected)
+        actual_map = cast("dict[str, Any]", actual)
+        return set(actual_map) == set(expected_map) and all(
+            state_value_matches(actual_map[k], v) for k, v in expected_map.items()
+        )
+    return bool(actual == expected)
+
+
 def raised_from_node(error: BaseException) -> str | None:
     """The node a runtime error names: the producing node for a reducer
     error, ``node_name`` otherwise, and ``None`` when it names none."""
@@ -938,7 +968,7 @@ def build_graph(
 
         body: Callable[[Any], Awaitable[Mapping[str, Any]]]
         if "raises" in node_spec:
-            body = _make_raising_fn(node_name, node_spec["raises"], trace)
+            body = _make_raising_fn(node_name, node_spec["raises"], trace, node_spec.get("error_category"))
         elif "flaky" in node_spec:
             body = _make_flaky_fn(node_name, node_spec["flaky"], trace, flaky_call_counts)
         elif "flaky_by_index" in node_spec:
@@ -1073,7 +1103,9 @@ def _record_event(event: NodeEvent) -> dict[str, Any]:
     if event.post_state is not None:
         rec["post_state"] = event.post_state.model_dump()
     if event.error is not None:
-        rec["error"] = event.error.category
+        # conformance-adapter §5.8 (proposal 0127 §4.1): an event entry's
+        # `error` is the event's own field, written `{category: <id>}`.
+        rec["error"] = {"category": event.error.category}
         cause_category = error_cause_category(event.error)
         if cause_category is not None:
             rec["error_category"] = cause_category
@@ -1170,7 +1202,8 @@ def assert_events_match(
 
     Each expected event is backfilled with the engine's defaults and compared
     on the keys it lists only, so a recorded event may carry more. A listed
-    key the recorded event lacks fails, even when the expected value is null.
+    key the recorded event lacks fails, even when the expected value is null,
+    and an entry's ``absent_keys`` names keys the recorded event must lack.
     Every recorded event must also carry the outcome its phase allows.
     """
     normalized = [normalize_expected_event(ev) for ev in expected]
@@ -1179,6 +1212,9 @@ def assert_events_match(
     )
     for i, (a, e) in enumerate(zip(actual, normalized, strict=True)):
         _assert_outcome_shape(a, f"{label} event {i}")
+        absent = cast("list[str]", e.pop("absent_keys", []))
+        present = [key for key in absent if key in a]
+        assert not present, f"{label} event {i} carries {present}, which absent_keys excludes: actual={a}"
         for key, want in e.items():
             assert key in a, f"{label} event {i} missing key {key!r}: actual={a}"
             assert a[key] == want, f"{label} event {i} key {key!r}: actual={a[key]!r}, expected={want!r}"

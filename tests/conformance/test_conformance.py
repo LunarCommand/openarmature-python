@@ -26,7 +26,6 @@ from openarmature.graph import (
     EndSentinel,
     GraphBuilder,
     NodeEvent,
-    NodeException,
     ObserverEvent,
     RoutingError,
     RuntimeGraphError,
@@ -42,6 +41,9 @@ from .adapter import (
     assert_events_match,
     build_graph,
     make_observer_fn,
+    raised_error_category,
+    raised_error_message,
+    raised_from_node,
 )
 from .harness import read_trace
 from .harness.subgraph_placement import resolve_subgraphs
@@ -248,6 +250,34 @@ async def test_runtime_fixture(fixture_path: Path) -> None:
     await _run_runtime_case(spec, fixture_path.stem)
 
 
+_EXPECTED_ERROR_KEYS = frozenset({"category", "raised_from", "message", "recoverable_state"})
+
+
+def _assert_expected_error(err: RuntimeGraphError, expected_err: Mapping[str, Any]) -> None:
+    """Check a raised error against every key its ``expected_error`` names."""
+    unread = sorted(set(expected_err) - _EXPECTED_ERROR_KEYS)
+    assert not unread, f"expected_error keys this runner does not read: {unread}"
+    category = raised_error_category(err)
+    assert category == expected_err["category"], (
+        f"raised error category: actual={category!r}, expected={expected_err['category']!r}"
+    )
+    if "raised_from" in expected_err:
+        assert raised_from_node(err) == expected_err["raised_from"], (
+            f"raised_from: actual={raised_from_node(err)!r}, expected={expected_err['raised_from']!r}"
+        )
+    if "message" in expected_err:
+        assert raised_error_message(err) == expected_err["message"], (
+            f"message: actual={raised_error_message(err)!r}, expected={expected_err['message']!r}"
+        )
+    if "recoverable_state" in expected_err:
+        recoverable = getattr(err, "recoverable_state", None)
+        assert recoverable is not None, f"{type(err).__name__} carries no recoverable_state"
+        assert recoverable.model_dump() == expected_err["recoverable_state"], (
+            f"recoverable_state: actual={recoverable.model_dump()!r}, "
+            f"expected={expected_err['recoverable_state']!r}"
+        )
+
+
 async def _run_runtime_case(spec: Mapping[str, Any], fixture_id: str) -> None:
     # A compile-outcome case (007-style, 041/042) wraps its graph under `graph:`
     # alongside expected_compile_error / expected_compile_warning; other cases
@@ -378,29 +408,14 @@ async def _run_runtime_case(spec: Mapping[str, Any], fixture_id: str) -> None:
     drain_harness.observers = observer_fixtures
     drain_harness.graph = compiled
 
-    # Top-level expected_error: legacy runtime-error fixtures (008, 009).
-    if "expected_error" in spec:
+    # A top-level expected_error with no `expected` block: the runtime-error
+    # fixtures (008, 009). One beside `expected` (014) takes the path below,
+    # which also checks the observer events.
+    if "expected_error" in spec and "expected" not in spec:
         with pytest.raises(RuntimeGraphError) as excinfo:
             await compiled.invoke(initial, observers=invocation_observers)
         await compiled.drain()
-
-        err = excinfo.value
-        expected_err = spec["expected_error"]
-        assert err.category == expected_err["category"]
-
-        if expected_err["category"] == "node_exception":
-            assert isinstance(err, NodeException)
-            assert err.node_name == expected_err["raised_from"]
-            assert str(err.__cause__) == expected_err["message"]
-            if "recoverable_state" in expected_err:
-                assert err.recoverable_state.model_dump() == expected_err["recoverable_state"]
-        elif expected_err["category"] == "routing_error":
-            assert isinstance(err, RoutingError)
-            if "recoverable_state" in expected_err:
-                assert err.recoverable_state.model_dump() == expected_err["recoverable_state"]
-
-        if "execution_order" in expected_err:
-            assert built.trace == expected_err["execution_order"]
+        _assert_expected_error(excinfo.value, spec["expected_error"])
         return
 
     # Proposal 0010 §6 Drain — multi-invocation fixture form
@@ -520,14 +535,14 @@ async def _run_runtime_case(spec: Mapping[str, Any], fixture_id: str) -> None:
     # Observer-fixture-with-error (014): the run is expected to raise, and
     # we still want to assert observer events captured before the failure
     # propagated.
-    nested_error = expected.get("expected_error")
+    nested_error = expected.get("expected_error") or spec.get("expected_error")
     if nested_error is not None:
         with pytest.raises(RuntimeGraphError) as excinfo:
             await compiled.invoke(initial, observers=invocation_observers)
         await compiled.drain()
-        assert excinfo.value.category == nested_error["category"]
-        if "message" in nested_error:
-            assert str(excinfo.value.__cause__) == nested_error["message"]
+        _assert_expected_error(excinfo.value, nested_error)
+        if "execution_order" in expected:
+            assert built.trace == expected["execution_order"]
         if not drain_nodes:
             # This path evaluates none of the success path's invariants.
             _assert_generic_invariants(expected.get("invariants") or {}, frozenset(), "")

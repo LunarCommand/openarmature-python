@@ -28,7 +28,6 @@ from openarmature.graph import (
     FailureIsolatedEvent,
     NodeException,
     ObserverEvent,
-    ParallelBranchesBranchFailed,
     RuntimeGraphError,
 )
 from openarmature.graph.middleware import (
@@ -43,8 +42,16 @@ from openarmature.graph.middleware import (
     deterministic_backoff,
 )
 
-from .adapter import ObserverFixture, assert_events_match, build_graph, make_observer_fn, raised_from_node
-from .harness import read_trace
+from .adapter import (
+    ObserverFixture,
+    assert_events_match,
+    build_graph,
+    make_observer_fn,
+    raised_error_category,
+    raised_from_node,
+    state_value_matches,
+)
+from .harness import assert_error_carries, read_trace
 from .harness.subgraph_placement import resolve_subgraphs
 from .middleware_seam import (
     ErrorRaiserMiddleware,
@@ -238,10 +245,9 @@ class CaptureSinks:
         self.trace_records: dict[str, list[TraceRecord]] = {}
         self.timing_records: dict[str, list[TimingRecord]] = {}
         self.state_inspector: dict[str, list[bool]] = {}
-        # Failure-isolation on_caught side channel (fixture 062): each
-        # entry records {increment_field, capture_message_field, count,
-        # message}; the harness overlays count/message onto final_state.
-        self.on_caught: list[dict[str, Any]] = []
+        # The messages an `on_caught: record` callback received, in call
+        # order, for `on_caught_calls`.
+        self.on_caught_calls: list[dict[str, str]] = []
 
 
 # ---------------------------------------------------------------------------
@@ -482,25 +488,14 @@ def _build_failure_isolation(config: Mapping[str, Any], sinks: CaptureSinks) -> 
         degraded = dict(cast("Mapping[str, Any]", degraded_raw))
 
     on_caught = None
-    on_caught_cfg = cast("Mapping[str, Any] | None", config.get("on_caught"))
+    on_caught_cfg = config.get("on_caught")
     if on_caught_cfg is not None:
-        kind = on_caught_cfg.get("kind")
-        if kind != "record_to_state_side_channel":
-            raise ValueError(f"unsupported on_caught kind: {kind}")
-        # The callback only receives the exception, so it records the
-        # invocation count + message into a side channel the harness
-        # overlays onto final_state after the run (fixture 062).
-        record: dict[str, Any] = {
-            "increment_field": cast("str", on_caught_cfg["increment_field"]),
-            "capture_message_field": cast("str", on_caught_cfg["capture_message_field"]),
-            "count": 0,
-            "message": "",
-        }
-        sinks.on_caught.append(record)
+        # The pipeline-utilities note defines one form, `on_caught: record`.
+        if on_caught_cfg != "record":
+            raise ValueError(f"unsupported on_caught: {on_caught_cfg!r}")
 
-        async def on_caught_cb(_exc: Exception) -> None:
-            record["count"] += 1
-            record["message"] = str(_exc)
+        async def on_caught_cb(exc: Exception) -> None:
+            sinks.on_caught_calls.append({"message": str(exc)})
 
         on_caught = on_caught_cb
 
@@ -720,7 +715,10 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(RuntimeGraphError) as excinfo:
             await compiled.invoke(initial)
         await compiled.drain()
-        assert excinfo.value.category == expected_err["category"]
+        actual_category = raised_error_category(excinfo.value)
+        assert actual_category == expected_err["category"], (
+            f"raised error category: actual={actual_category!r}, expected={expected_err['category']!r}"
+        )
         if "message" in expected_err and isinstance(excinfo.value, NodeException):
             assert str(excinfo.value.__cause__) == expected_err["message"]
         if "cause_message" in expected_err and isinstance(excinfo.value, NodeException):
@@ -734,8 +732,8 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
             while leaf.__cause__ is not None:
                 leaf = leaf.__cause__
             assert str(leaf) == expected_err["cause_message"]
-        if "branch_name" in expected_err and isinstance(excinfo.value, ParallelBranchesBranchFailed):
-            assert excinfo.value.branch_name == expected_err["branch_name"]
+        if "carries" in expected_err:
+            assert_error_carries(excinfo.value, cast("Mapping[str, Any]", expected_err["carries"]))
         if "raised_from" in expected_err:
             node = raised_from_node(excinfo.value)
             assert node == expected_err["raised_from"], (
@@ -747,14 +745,14 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
             assert actual_fan_out == expected_err["fan_out_category"], (
                 f"fan_out_category: actual={actual_fan_out!r}, expected={expected_err['fan_out_category']!r}"
             )
-        if "flaky_call_count" in expected_err:
+        if "flaky_call_count" in expected:
             # The count names no node, so it is only unambiguous with one flaky node.
             assert len(flaky_calls) == 1, (
                 f"flaky_call_count needs exactly one flaky node; saw {sorted(flaky_calls)}"
             )
             (calls,) = flaky_calls.values()
-            assert calls == expected_err["flaky_call_count"], (
-                f"the flaky node ran {calls} time(s), expected {expected_err['flaky_call_count']}"
+            assert calls == expected["flaky_call_count"], (
+                f"the flaky node ran {calls} time(s), expected {expected['flaky_call_count']}"
             )
         # ``recoverable_state`` may live nested under ``expected_error``
         # (legacy fan-out shape) or as a sibling under ``expected`` (per
@@ -843,12 +841,10 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
         if run_idx == 0:
             observer_fixtures = run_observer_fixtures
 
-    # Overlay the on_caught side channel (fixture 062) onto the final
-    # state: the callback can't write graph state directly, so the harness
-    # reflects its recorded count + message into the fields the fixture names.
-    for rec in sinks.on_caught:
-        final_states[0][rec["increment_field"]] = rec["count"]
-        final_states[0][rec["capture_message_field"]] = rec["message"]
+    if "on_caught_calls" in expected:
+        assert sinks.on_caught_calls == expected["on_caught_calls"], (
+            f"on_caught_calls: actual={sinks.on_caught_calls}, expected={expected['on_caught_calls']}"
+        )
 
     if "final_state" in expected:
         _assert_final_state(final_states[0], expected["final_state"], spec)
@@ -1097,7 +1093,7 @@ def _assert_final_state(
                         f"final_state[{key!r}].{sub_key} mismatch: actual={actual_sub}, expected={sub_val}"
                     )
             continue
-        assert actual_val == expected_val, (
+        assert state_value_matches(actual_val, expected_val), (
             f"final_state[{key!r}] mismatch: actual={actual_val}, expected={expected_val}"
         )
 

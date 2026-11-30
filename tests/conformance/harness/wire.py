@@ -2,30 +2,27 @@
 requests and on the attributes of raised exceptions.
 
 These helpers are capability-agnostic: any fixture format that uses
-``expected_wire_request`` (literal compare with wildcards),
-``expected_wire_request_checks`` (sibling boolean checks), or
-``expected.raises.carries`` (error-attribute introspection) can drive
-into the same helpers.
+``expected_wire_request`` (exact compare), ``expected_wire_request_includes``
+(compare by named keys) or ``expected.raises.carries`` (error-attribute
+introspection) can drive into the same helpers.
 
-The ``"*"`` literal in an ``expected_wire_request`` string slot is a
-wildcard: the actual value MUST be present and a non-empty string, but
-the specific value is exempted from literal comparison. This convention
-is documented in the spec's llm-provider conformance fixtures
-(021/026/027) and inherited by any future capability that needs the
-same shape.
+The ``"<any-string>"`` value in an expected string slot matches any
+non-empty string.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, cast
 
 import httpx
 
 from .mock_messages import FixtureSchemaInvalid
 
-WILDCARD = "*"
+# conformance-adapter §5.10 (proposal 0127): `<any-string>` matches a present,
+# non-empty string. It replaces the retired `"*"` wildcard.
+ANY_STRING = "<any-string>"
 
 
 def request_body(captured: httpx.Request) -> dict[str, Any]:
@@ -43,20 +40,15 @@ def match_wire_body(
     path: str = "$",
 ) -> None:
     """Recursive deep-equal between an actual wire-body value and an
-    expected shape. Strings equal to ``"*"`` in the expected value match
-    any non-empty string in the actual value. ``expected_wire_request``
-    is a literal compare: keys present in ``actual`` but absent from
-    ``expected`` are NOT allowed. Partial assertions belong in the
-    sibling ``expected_wire_request_checks`` block.
+    expected shape. ``"<any-string>"`` in the expected value matches any
+    non-empty string. Keys present in ``actual`` but absent from
+    ``expected`` are NOT allowed; :func:`match_wire_includes` is the
+    named-keys form.
 
     Raises :class:`AssertionError` with a JSON-pointer-style path on
     mismatch.
     """
-    if isinstance(expected, str) and expected == WILDCARD:
-        if not (isinstance(actual, str) and actual):
-            raise AssertionError(
-                f"wire mismatch at {path}: expected non-empty string (wildcard), got {actual!r}"
-            )
+    if _matches_any_string(actual, expected, path):
         return
 
     if isinstance(expected, Mapping):
@@ -91,60 +83,116 @@ def match_wire_body(
         raise AssertionError(f"wire mismatch at {path}: actual={actual!r}, expected={expected!r}")
 
 
-def assert_response_format_absent(body: Mapping[str, Any]) -> None:
-    """Assert the wire body has no ``response_format`` key."""
-    if "response_format" in body:
-        raise AssertionError(
-            f"wire check failed: response_format present (value={body['response_format']!r}), expected absent"
-        )
+def _matches_any_string(actual: Any, expected: Any, path: str) -> bool:
+    if not (isinstance(expected, str) and expected == ANY_STRING):
+        return False
+    if not (isinstance(actual, str) and actual):
+        raise AssertionError(f"wire mismatch at {path}: expected a non-empty string, got {actual!r}")
+    return True
 
 
-def assert_tool_choice_absent(body: Mapping[str, Any]) -> None:
-    """Assert the wire body has no ``tool_choice`` key.
+# conformance-adapter §8.4 (proposal 0127 §1.3): the wire copies of a value the
+# case supplies stay exact inside an includes body, so a schema the mapping
+# rewrote cannot pass by matching only the keys the fixture names.
+_EXACT_INCLUDES_PATHS = (
+    ("response_format", "json_schema", "schema"),
+    ("tools", "*", "function", "parameters"),
+)
 
-    When the caller omits ``tool_choice`` from the ``complete()`` call,
-    the wire body MUST omit the field entirely so the OpenAI provider's
-    own default applies. Mirrors
-    :func:`assert_response_format_absent`'s pattern.
+
+def _is_exact_position(keys: tuple[str, ...]) -> bool:
+    for pattern in _EXACT_INCLUDES_PATHS:
+        if len(pattern) == len(keys) and all(p in ("*", k) for p, k in zip(pattern, keys, strict=True)):
+            return True
+    return False
+
+
+def match_wire_includes(actual: Any, expected: Any) -> None:
+    """Match a wire body by the keys ``expected`` names.
+
+    The wire copy of a response schema or a tool's parameter schema compares
+    exactly; everything else follows :func:`match_by_named_keys`.
     """
-    if "tool_choice" in body:
-        raise AssertionError(
-            f"wire check failed: tool_choice present (value={body['tool_choice']!r}), expected absent"
-        )
+    _match_named(actual, expected, path="$", keys=(), exact=_is_exact_position, label="wire")
 
 
-def assert_system_references_schema(body: Mapping[str, Any], schema: Mapping[str, Any]) -> None:
-    """Assert the first wire message is a system message whose content
-    references the supplied JSON Schema (via substring match of the
-    canonical-JSON form).
+def match_by_named_keys(actual: Any, expected: Any, *, label: str = "value") -> None:
+    """Match a parsed JSON document by the keys ``expected`` names.
+
+    A mapping asserts only the keys it names, at every depth, and a sibling
+    ``<key>_absent_keys`` list names keys that must be missing from ``<key>``.
+    ``absent_keys`` inside a list entry names keys missing from that entry. A
+    list compares complete and in order, and ``"<any-string>"`` matches any
+    non-empty string.
     """
-    messages = body.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise AssertionError(
-            "wire check failed: expected a non-empty messages list to verify system-message presence"
-        )
-    first = cast("list[Any]", messages)[0]
-    if not isinstance(first, dict):
-        raise AssertionError(
-            f"wire check failed: first message is not an object (got {first!r}), "
-            "cannot verify schema-directive reference"
-        )
-    first_dict = cast("dict[str, Any]", first)
-    if first_dict.get("role") != "system":
-        raise AssertionError(
-            f"wire check failed: first message is not system (got {first_dict!r}), "
-            "cannot verify schema-directive reference"
-        )
-    content = first_dict.get("content")
-    if not isinstance(content, str):
-        raise AssertionError(
-            f"wire check failed: system message content is not a string (got {type(content).__name__})"
-        )
-    schema_json = json.dumps(schema, sort_keys=True)
-    if schema_json not in content:
-        raise AssertionError(
-            "wire check failed: system message content does not contain the serialized schema; "
-            f"content={content!r}"
+    _match_named(actual, expected, path="$", keys=(), exact=lambda _keys: False, label=label)
+
+
+def _match_named(
+    actual: Any,
+    expected: Any,
+    *,
+    path: str,
+    keys: tuple[str, ...],
+    exact: Callable[[tuple[str, ...]], bool],
+    label: str,
+) -> None:
+    if keys and exact(keys):
+        match_wire_body(actual, expected, path=path)
+        return
+    if _matches_any_string(actual, expected, path):
+        return
+    if isinstance(expected, Mapping):
+        if not isinstance(actual, Mapping):
+            raise AssertionError(f"{label} mismatch at {path}: expected object, got {type(actual).__name__}")
+        expected_map = cast("Mapping[str, Any]", expected)
+        actual_map = cast("Mapping[str, Any]", actual)
+        for key, exp_v in expected_map.items():
+            if key == "absent_keys" or key.endswith("_absent_keys"):
+                owner = key[: -len("_absent_keys")] if key != "absent_keys" else None
+                target = actual_map if owner is None else actual_map.get(owner)
+                if owner is not None and owner not in actual_map:
+                    raise AssertionError(
+                        f"{label} mismatch at {path}: {key} names {owner!r}, which is missing"
+                    )
+                if not isinstance(target, Mapping):
+                    raise AssertionError(f"{label} mismatch at {path}.{owner}: expected object for {key}")
+                present = [k for k in cast("list[str]", exp_v) if k in cast("Mapping[str, Any]", target)]
+                if present:
+                    raise AssertionError(f"{label} mismatch at {path}: {key} found present keys {present}")
+                continue
+            if key not in actual_map:
+                raise AssertionError(f"{label} mismatch at {path}: missing key {key!r}")
+            _match_named(
+                actual_map[key], exp_v, path=f"{path}.{key}", keys=(*keys, key), exact=exact, label=label
+            )
+        return
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            raise AssertionError(f"{label} mismatch at {path}: expected list, got {type(actual).__name__}")
+        expected_list = cast("list[Any]", expected)
+        actual_list = cast("list[Any]", actual)
+        if len(actual_list) != len(expected_list):
+            raise AssertionError(
+                f"{label} mismatch at {path}: length differs "
+                f"(actual={len(actual_list)}, expected={len(expected_list)})"
+            )
+        for idx, (a, e) in enumerate(zip(actual_list, expected_list, strict=True)):
+            _match_named(a, e, path=f"{path}[{idx}]", keys=(*keys, "*"), exact=exact, label=label)
+        return
+    if actual != expected:
+        raise AssertionError(f"{label} mismatch at {path}: actual={actual!r}, expected={expected!r}")
+
+
+def check_wire_includes_body(expected: Mapping[str, Any]) -> None:
+    """Reject an includes body that writes top-level absence inside itself."""
+    # conformance-adapter §5.16: top-level absence belongs in
+    # `expected_wire_request_absent_keys`; `absent_keys` here is
+    # fixture_schema_invalid.
+    if "absent_keys" in expected:
+        raise FixtureSchemaInvalid(
+            "expected_wire_request_includes carries a top-level absent_keys; write "
+            "expected_wire_request_absent_keys instead"
         )
 
 

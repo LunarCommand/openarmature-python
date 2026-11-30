@@ -53,7 +53,7 @@ from openarmature.observability.correlation import (  # noqa: E402
 )
 from openarmature.observability.otel import OTelObserver  # noqa: E402
 
-from .adapter import build_graph, error_cause_category  # noqa: E402
+from .adapter import build_graph, error_cause_category, raised_error_category  # noqa: E402
 from .harness import read_trace  # noqa: E402
 from .harness.mock_messages import message_for  # noqa: E402
 from .harness.subgraph_placement import resolve_subgraphs  # noqa: E402
@@ -730,7 +730,7 @@ _DRIVER_EXPECTED_KEYS: dict[str, frozenset[str]] = {
             "no_openarmature_spans_on_global",
         }
     ),
-    "_run_fixture_009": frozenset({"span_tree", "invocation_count", "invariants"}),
+    "_run_fixture_009": frozenset({"span_tree", "invariants"}),
     "_run_fixture_011": frozenset({"determinism_check", "invariants"}),
 }
 
@@ -821,6 +821,7 @@ async def test_observability_fixture(fixture_path: Path) -> None:
             fixture_id,
             cast("str", _case.get("name") or "<unnamed>"),
             cast("Mapping[str, Any]", _case.get("expected") or {}),
+            _IMPLEMENTED_INVARIANTS.get(fixture_id, frozenset()),
         )
     # After the hollow-case check, as in the Langfuse runner, so an invariants-only
     # case on a registered driver is reported as hollow, not as an unread key.
@@ -2208,6 +2209,13 @@ _CORRELATION_ID_INVARIANTS = frozenset(
 )
 
 
+# The drivers that implement every invariant a fixture's cases declare, so a
+# case that asserts only through them still asserts something.
+_IMPLEMENTED_INVARIANTS: dict[str, frozenset[str]] = {
+    "009-otel-correlation-id-cross-cutting": _CORRELATION_ID_INVARIANTS,
+}
+
+
 async def _run_fixture_009_case(case: Mapping[str, Any]) -> None:
     expected = cast("dict[str, Any]", case["expected"])
     _assert_invariants_recognized(case, _CORRELATION_ID_INVARIANTS, "fixture 009")
@@ -2242,11 +2250,6 @@ async def _run_fixture_009_case(case: Mapping[str, Any]) -> None:
     by_trace: dict[int, list[Any]] = {}
     for s in spans:
         by_trace.setdefault(s.context.trace_id, []).append(s)
-    if (invocation_count := expected.get("invocation_count")) is not None:
-        assert len(by_trace) == int(invocation_count), (
-            f"expected {invocation_count} distinct traces (one per invocation); got {len(by_trace)}"
-        )
-
     all_cids = _all_correlation_ids(spans)
     per_trace_cids = [_all_correlation_ids(trace_spans) for trace_spans in by_trace.values()]
     not_uuidv4 = sorted(repr(c) for c in all_cids if not _is_uuidv4(c))
@@ -3901,7 +3904,7 @@ async def _run_fixture_031_case(case: Mapping[str, Any]) -> None:
     caller_cid = case.get("caller_correlation_id")
     with pytest.raises(RuntimeGraphError) as excinfo:
         await compiled.invoke(initial_state, correlation_id=caller_cid)
-    assert excinfo.value.category == expected_error["category"]
+    assert raised_error_category(excinfo.value) == expected_error["category"]
     await compiled.drain()
 
     # Capture first run's invocation_id from the latest save.
@@ -5519,12 +5522,6 @@ def _build_tool_graph(case: Mapping[str, Any]) -> tuple[Any, type[Any], list[Any
     return builder.compile(), state_cls, providers
 
 
-# Maps a usageDetails key (the SDK's camelCase wire form) to the matching
-# LangfuseUsage dataclass attribute. Only keys whose casing diverges appear
-# here; input / output / total already match their attribute names.
-_USAGE_DETAIL_ATTR: dict[str, str] = {"searchUnits": "search_units"}
-
-
 # The `langfuse_observer:` sub-keys this harness applies. Section 5.5 defines
 # more; an unlisted one raises rather than being dropped, because a dropped knob
 # and an honoured one look identical from the assertion. Fixture 160 is the case
@@ -5652,8 +5649,21 @@ _LANGFUSE_OBSERVATION_DIRECTIVES = frozenset(
         "statusMessage",
         "type",
         "usageDetails",
+        "usageDetails_absent_keys",
     }
 )
+
+
+def _usage_details_map(usage: Any) -> dict[str, Any]:
+    """The ``usageDetails`` map an observation's usage record renders: its
+    non-null figures under their camelCase keys, and ``{}`` without a record."""
+    # observability §8.4.5 / §8.4.7: only the reported figures render, and an
+    # observation with no usage record carries Langfuse's default empty map.
+    if usage is None:
+        return {}
+    figures = {"input": usage.input, "output": usage.output, "total": usage.total}
+    figures["searchUnits"] = usage.search_units
+    return {key: value for key, value in figures.items() if value is not None}
 
 
 def _assert_langfuse_observation_tree(
@@ -5698,31 +5708,15 @@ def _assert_langfuse_observation_tree(
             )
         if "model" in exp:
             assert match.model == exp["model"], f"{exp_name!r}: model {match.model!r} != {exp['model']!r}"
-        if "usageDetails" in exp:
-            expected_usage = cast("dict[str, Any]", exp["usageDetails"])
-            if expected_usage:
-                assert match.usage is not None, f"{exp_name!r}: expected usageDetails but usage is None"
-                for uk, uv in expected_usage.items():
-                    # usageDetails keys are the SDK's camelCase form; map to the
-                    # LangfuseUsage snake_case attribute (searchUnits ->
-                    # search_units). Keys already matching an attribute name
-                    # (input / output / total) pass through unchanged.
-                    attr = _USAGE_DETAIL_ATTR.get(uk, uk)
-                    actual_usage = getattr(match.usage, attr, None)
-                    assert actual_usage == uv, f"{exp_name!r}: usageDetails.{uk} {actual_usage!r} != {uv!r}"
-            else:
-                # An empty usageDetails ({}) asserts no usage figures were
-                # reported: the observation carries no usage record, or one whose
-                # figures are all None (the open-map "empty" convention).
-                assert match.usage is None or all(
-                    v is None
-                    for v in (
-                        match.usage.input,
-                        match.usage.output,
-                        match.usage.total,
-                        match.usage.search_units,
-                    )
-                ), f"{exp_name!r}: expected empty usageDetails but usage carries figures: {match.usage!r}"
+        # conformance-adapter §8.4 (proposal 0127 §1.3 / §1.4): usageDetails
+        # matches by the keys it names, and `usageDetails_absent_keys` names
+        # keys it must lack.
+        usage_map = _usage_details_map(match.usage)
+        for uk, uv in cast("dict[str, Any]", exp.get("usageDetails") or {}).items():
+            assert uk in usage_map, f"{exp_name!r}: usageDetails lacks {uk!r}: {usage_map!r}"
+            assert usage_map[uk] == uv, f"{exp_name!r}: usageDetails.{uk} {usage_map[uk]!r} != {uv!r}"
+        for uk in cast("list[str]", exp.get("usageDetails_absent_keys") or []):
+            assert uk not in usage_map, f"{exp_name!r}: usageDetails carries {uk!r}: {usage_map!r}"
         if "input" in exp:
             assert match.input == exp["input"], f"{exp_name!r}: input {match.input!r} != {exp['input']!r}"
         if "output" in exp:
@@ -6660,6 +6654,7 @@ def _build_simple_llm_graph(
 
     response_schema = cast("dict[str, Any] | None", calls_llm_spec.get("response_schema"))
     tools = _tools_from_wire_spec(cast("list[dict[str, Any]] | None", calls_llm_spec.get("tools")))
+    retry = _call_retry_config(cast("dict[str, Any] | None", calls_llm_spec.get("retry")))
 
     async def ask_body(_s: Any) -> dict[str, str]:
         response = await _complete_with_optional_prompt(
@@ -6669,6 +6664,7 @@ def _build_simple_llm_graph(
             prompt_result=prompt_result,
             response_schema=response_schema,
             tools=tools,
+            retry=retry,
         )
         return {stores_in: response.message.content or ""}
 
@@ -6825,6 +6821,21 @@ def _render_prompt_result(case: Mapping[str, Any], prompt_name: str) -> Any:
     )
 
 
+def _call_retry_config(spec: Mapping[str, Any] | None) -> Any:
+    """The call-level ``RetryConfig`` a ``calls_llm.retry`` block declares, or
+    ``None`` without one. Only the deterministic backoff is supported."""
+    if spec is None:
+        return None
+    from openarmature.graph import RetryConfig, deterministic_backoff  # noqa: PLC0415
+
+    backoff = cast("Mapping[str, Any]", spec.get("backoff") or {"type": "deterministic"})
+    assert backoff.get("type") == "deterministic", f"unsupported calls_llm.retry backoff: {dict(backoff)!r}"
+    return RetryConfig(
+        max_attempts=int(spec["max_attempts"]),
+        backoff=deterministic_backoff(float(backoff.get("seconds", 0))),
+    )
+
+
 async def _complete_with_optional_prompt(
     provider: Any,
     messages: Sequence[Any],
@@ -6833,6 +6844,7 @@ async def _complete_with_optional_prompt(
     prompt_result: Any,
     response_schema: Any = None,
     tools: Any = None,
+    retry: Any = None,
 ) -> Any:
     """Call ``provider.complete`` inside the active-prompt context when the node
     rendered a prompt, otherwise call it directly.
@@ -6848,9 +6860,11 @@ async def _complete_with_optional_prompt(
         # the typed event.
         with with_active_prompt(prompt_result):
             return await provider.complete(
-                messages, tools=tools, config=config, response_schema=response_schema
+                messages, tools=tools, config=config, response_schema=response_schema, retry=retry
             )
-    return await provider.complete(messages, tools=tools, config=config, response_schema=response_schema)
+    return await provider.complete(
+        messages, tools=tools, config=config, response_schema=response_schema, retry=retry
+    )
 
 
 def _build_chain_llm_graph(
@@ -8110,8 +8124,7 @@ async def _run_llm_cache_fixture(spec: Mapping[str, Any]) -> None:
 
 async def _run_llm_cache_fixture_case(case: Mapping[str, Any]) -> None:
     """Build a simple LLM-calling graph, capture the response, and
-    assert on response_usage + llm_span_attributes /
-    llm_span_attributes_absent expectations.
+    assert on the response_usage and llm_spans expectations.
     """
     import json
 
@@ -8203,26 +8216,46 @@ async def _run_llm_cache_fixture_case(case: Mapping[str, Any]) -> None:
                 f"response_usage.{field_name}: expected {expected_value!r}, got {actual!r}"
             )
 
-    # ---- LLM span attribute assertions
-    llm_spans = [s for s in exporter.get_finished_spans() if s.name == "openarmature.llm.complete"]
-    assert len(llm_spans) == 1, f"expected exactly one LLM provider span; got {len(llm_spans)}"
-    llm_span_attrs = dict(llm_spans[0].attributes or {})
+    _assert_llm_spans(
+        exporter.get_finished_spans(), cast("list[dict[str, Any]]", expected.get("llm_spans") or [])
+    )
 
-    expected_attrs = cast("dict[str, Any] | None", expected.get("llm_span_attributes"))
-    if expected_attrs is not None:
-        for attr_name, expected_value in expected_attrs.items():
-            actual = llm_span_attrs.get(attr_name)
-            assert actual == expected_value, (
-                f"llm_span_attributes[{attr_name!r}]: expected {expected_value!r}, got {actual!r}"
-            )
 
-    absent_attrs = cast("list[str] | None", expected.get("llm_span_attributes_absent"))
-    if absent_attrs is not None:
-        for attr_name in absent_attrs:
-            assert attr_name not in llm_span_attrs, (
-                f"llm_span_attributes_absent: {attr_name!r} unexpectedly present "
-                f"with value {llm_span_attrs[attr_name]!r}"
+_LLM_SPAN_ENTRY_KEYS = frozenset({"attempt_index", "attributes", "attributes_absent", "error_category"})
+
+
+def _assert_llm_spans(spans: Sequence[Any], expected: list[dict[str, Any]]) -> None:
+    """Assert the LLM provider spans a call produced against an ``llm_spans`` list."""
+    # conformance-adapter §5.11: the list names every LLM provider span the call
+    # produced, in attempt order, and each entry asserts only the keys it carries.
+    from opentelemetry.trace import StatusCode  # noqa: PLC0415
+
+    llm = sorted(
+        (s for s in spans if s.name == "openarmature.llm.complete"),
+        key=lambda s: dict(s.attributes or {}).get("openarmature.llm.attempt_index", 0),
+    )
+    assert len(llm) == len(expected), f"llm_spans names {len(expected)} span(s); the call produced {len(llm)}"
+    for position, (span, entry) in enumerate(zip(llm, expected, strict=True)):
+        unknown = sorted(set(entry) - _LLM_SPAN_ENTRY_KEYS)
+        assert not unknown, f"llm_spans[{position}] carries keys this harness does not read: {unknown}"
+        attrs = dict(span.attributes or {})
+        if "attempt_index" in entry:
+            assert attrs.get("openarmature.llm.attempt_index") == entry["attempt_index"], (
+                f"llm_spans[{position}].attempt_index: {attrs.get('openarmature.llm.attempt_index')!r}"
             )
+        for name, value in cast("dict[str, Any]", entry.get("attributes") or {}).items():
+            assert name in attrs, f"llm_spans[{position}]: attribute {name!r} missing"
+            assert attrs[name] == value, f"llm_spans[{position}]: {name}={attrs[name]!r}, expected {value!r}"
+        for name in cast("list[str]", entry.get("attributes_absent") or []):
+            assert name not in attrs, f"llm_spans[{position}]: {name!r} present with {attrs[name]!r}"
+        if "error_category" in entry:
+            want = entry["error_category"]
+            if want is None:
+                assert span.status.status_code != StatusCode.ERROR, f"llm_spans[{position}] failed"
+            else:
+                assert attrs.get("openarmature.error.category") == want, (
+                    f"llm_spans[{position}].error_category: {attrs.get('openarmature.error.category')!r}"
+                )
 
 
 async def _run_typed_event_fixture_case(

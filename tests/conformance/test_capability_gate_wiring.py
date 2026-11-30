@@ -2,10 +2,8 @@
 
 # Spec basis: conformance-adapter §5.5 (proposal 0116). The gate's own logic is
 # covered by tests/unit/test_conformance_capability_gate.py; what is covered here
-# is that the RUNNERS consult it, which their fixtures cannot yet demonstrate --
-# no fixture at the current spec pin carries `requires_capability` (157 / 158
-# arrive with the pin bump). Rather than let the wiring sit unexercised until
-# then, these tests inject a gate into a real activated fixture.
+# is that the RUNNERS consult it. These tests inject a gate into a real activated
+# fixture, so the check does not depend on which fixtures happen to carry one.
 
 from __future__ import annotations
 
@@ -19,6 +17,7 @@ import yaml
 from . import test_observability as otel_runner
 from . import test_observability_langfuse as langfuse_runner
 from .harness.capabilities import RecognizedSkip
+from .harness.vocabulary import UNIMPLEMENTED_CAPABILITIES
 
 # A two-case activated Langfuse fixture; both cases pass ungated, so any failure
 # below is the gate's doing rather than the fixture's.
@@ -297,8 +296,9 @@ def test_every_gated_fixture_belongs_to_a_runner_that_implements_the_gate() -> N
     # an llm-provider / retrieval / checkpoint / prompt-management fixture would
     # parse cleanly and then be dropped on the floor by a runner that never looks
     # for it -- executing an arm meant for a different adapter class, silently.
-    # Only the Langfuse runner implements the gate today, so any gated fixture
-    # outside observability/ is a wiring gap this must surface.
+    # The Langfuse and llm-provider runners implement the gate, so a gated
+    # fixture anywhere else is a wiring gap this must surface. A directory whose
+    # capability has no runner at all runs nothing, gated or not.
     #
     # CONFORMANCE_DIR is `<submodule>/spec/observability/conformance`, so the
     # directory holding the capability folders is parents[1] (`<submodule>/spec`),
@@ -314,10 +314,11 @@ def test_every_gated_fixture_belongs_to_a_runner_that_implements_the_gate() -> N
         f"the sweep root {spec_root} does not contain the observability conformance directory, "
         f"so it scanned {len(scanned)} fixtures and would report no gated fixtures whatever lands."
     )
-    unhandled = [f for f in _gated_fixtures(spec_root) if not f.startswith("observability/")]
+    handled = ("observability/", "llm-provider/", *(f"{name}/" for name in UNIMPLEMENTED_CAPABILITIES))
+    unhandled = [f for f in _gated_fixtures(spec_root) if not f.startswith(handled)]
     assert not unhandled, (
         f"fixtures {unhandled} carry `requires_capability`, but only the observability Langfuse "
-        f"runner implements the gate. Wire it into their runner "
+        f"and llm-provider runners implement the gate. Wire it into their runner "
         f"(tests/conformance/harness/capabilities.py) before those fixtures are activated."
     )
 

@@ -20,6 +20,8 @@ import json
 import re
 from typing import Any
 
+from .wire import match_by_named_keys
+
 # Records the deterministic base64 prefixes emitted by the
 # ``base64_data_synthetic`` directive across a fixture run. The
 # ``attribute_does_not_contain`` assertion (with
@@ -56,18 +58,16 @@ def assert_attribute_parses_as_messages(
     attrs: dict[str, Any],
     expected_by_attr: dict[str, list[dict[str, Any]]],
 ) -> None:
-    """Assert each ``attrs[name]`` is a JSON-encoded message array
-    whose parse equals the expected list."""
+    """Assert each ``attrs[name]`` is a JSON-encoded message array that
+    matches the expected list by the keys each entry names."""
+    # conformance-adapter §8.4 (proposal 0127 §1.3): the messages are not an
+    # exact position, so they match by named keys, with `_absent_keys`.
     for attr_name, expected_messages in expected_by_attr.items():
         raw = attrs.get(attr_name)
         assert isinstance(raw, str), (
             f"attribute {attr_name!r} MUST be present as a string; got {type(raw).__name__}"
         )
-        parsed = json.loads(raw)
-        assert parsed == expected_messages, (
-            f"attribute {attr_name!r} parsed-shape mismatch.\n"
-            f"expected: {expected_messages!r}\ngot: {parsed!r}"
-        )
+        match_by_named_keys(json.loads(raw), expected_messages, label=f"attribute {attr_name!r}")
 
 
 # Used by fixture 018 (request.extras).

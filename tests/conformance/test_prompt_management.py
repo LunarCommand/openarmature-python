@@ -10,6 +10,7 @@ no I/O or network involved.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -431,11 +432,6 @@ def _assert_per_call(
     # (e.g., first-backend hit means second-backend isn't consulted)
     # would have its expectation silently ignored if these checks
     # only ran inside the ``raises`` branch.
-    if call.expected.secondary_backend_call_count is not None:
-        assert backends["secondary"].call_count == call.expected.secondary_backend_call_count, (
-            f"expected secondary call_count={call.expected.secondary_backend_call_count}, "
-            f"got {backends['secondary'].call_count}"
-        )
     if call.expected.backend_call_counts is not None:
         for name, count in call.expected.backend_call_counts.items():
             actual_count = backends[name].call_count
@@ -478,15 +474,6 @@ def _assert_per_call(
         assert isinstance(result, PromptResult), f"expected PromptResult, got {type(result).__name__}"
         expected = call.expected.prompt_result.model_dump(exclude_none=True)
         for key, value in expected.items():
-            if key == "rendered_hash_present":
-                if value:
-                    assert result.rendered_hash, "expected rendered_hash present"
-                continue
-            if key == "rendered_hash_non_empty_string":
-                if value:
-                    assert isinstance(result.rendered_hash, str)
-                    assert len(result.rendered_hash) > 0
-                continue
             if key == "messages":
                 expected_messages: list[dict[str, Any]] = value
                 actual_messages = [m.model_dump(exclude_none=True) for m in result.messages]
@@ -499,7 +486,9 @@ def _assert_per_call(
                 )
                 continue
             actual_attr = getattr(result, key)
-            assert actual_attr == value, f"prompt_result.{key}: expected {value!r}, got {actual_attr!r}"
+            assert _value_matches(actual_attr, value), (
+                f"prompt_result.{key}: expected {value!r}, got {actual_attr!r}"
+            )
 
 
 def _assert_result_equivalence(
@@ -558,19 +547,9 @@ def _assert_capture_attrs(capture_name: str, actual: Any, expected: dict[str, An
     # Prompt / PromptResult. Handles sampling (flatten extras + dump),
     # *_absent flags, and dict-typed observability_entities.
     for key, expected_value in expected.items():
-        if key == "sampling_absent":
-            if expected_value:
-                actual_sampling = getattr(actual, "sampling", None)
-                assert actual_sampling is None, (
-                    f"{capture_name}.sampling: expected absent, got {actual_sampling!r}"
-                )
-            continue
-        if key == "observability_entities_absent":
-            if expected_value:
-                actual_oe = getattr(actual, "observability_entities", None)
-                assert actual_oe is None, (
-                    f"{capture_name}.observability_entities: expected absent, got {actual_oe!r}"
-                )
+        if key.endswith("_absent_keys"):
+            owner = key[: -len("_absent_keys")]
+            _assert_absent_keys(f"{capture_name}.{owner}", getattr(actual, owner), expected_value)
             continue
         if key == "sampling":
             actual_sampling = getattr(actual, "sampling", None)
@@ -592,9 +571,29 @@ def _assert_capture_attrs(capture_name: str, actual: Any, expected: dict[str, An
             actual_value = [
                 _message_to_dict_for_compare(cast("Message", m)) for m in cast("list[Any]", actual_value)
             ]
-        assert actual_value == expected_value, (
+        assert _value_matches(actual_value, expected_value), (
             f"{capture_name}.{key}: expected {expected_value!r}, got {actual_value!r}"
         )
+
+
+def _value_matches(actual: Any, expected: Any) -> bool:
+    # conformance-adapter §5.10: `<any-string>` matches a present, non-empty
+    # string.
+    if expected == "<any-string>":
+        return isinstance(actual, str) and bool(actual)
+    return bool(actual == expected)
+
+
+def _assert_absent_keys(label: str, owner: Any, names: list[str]) -> None:
+    """Assert ``owner`` lacks each named key or field; a null one counts as absent."""
+    # conformance-adapter §8.4 (proposal 0127 §1.4 / §1.5): on a record in the
+    # implementation's own language, a null field counts as absent.
+    for name in names:
+        if isinstance(owner, Mapping):
+            value = cast("Mapping[str, Any]", owner).get(name)
+        else:
+            value = getattr(owner, name, None)
+        assert value is None, f"{label}.{name}: expected absent, got {value!r}"
 
 
 def _message_to_dict_for_compare(message: Message) -> dict[str, Any]:
@@ -739,7 +738,6 @@ def _apply_top_level_expected(expected: FixtureExpectedTopLevel, captures: dict[
         group = captures[pg_expected.of]
         assert isinstance(group, PromptGroup)
         assert group.group_name == pg_expected.group_name
-        assert len(group.members) == pg_expected.member_count
         if pg_expected.member_names is not None:
             assert [m.name for m in group.members] == pg_expected.member_names
 
@@ -766,8 +764,15 @@ def _apply_top_level_expected(expected: FixtureExpectedTopLevel, captures: dict[
     # attribute dict.
     model_extra: dict[str, Any] = expected.model_extra or {}
     for capture_name, expected_attrs in model_extra.items():
-        if not isinstance(expected_attrs, dict):
+        if capture_name.endswith("_absent_keys"):
+            # `<capture>_absent_keys` names fields the capture must lack.
+            owner = capture_name[: -len("_absent_keys")]
+            assert owner in captures, f"{capture_name} names capture {owner!r}, which was not captured"
+            _assert_absent_keys(owner, captures[owner], cast("list[str]", expected_attrs))
             continue
+        assert isinstance(expected_attrs, dict), (
+            f"expected.{capture_name} is {type(expected_attrs).__name__}, not a capture's attribute map"
+        )
         if capture_name not in captures:
             raise AssertionError(f"expected capture {capture_name!r} not found in captures")
         _assert_capture_attrs(capture_name, captures[capture_name], cast(dict[str, Any], expected_attrs))

@@ -151,8 +151,14 @@ __all__ = [
 ]
 
 
-def assert_case_asserts_something(fixture_stem: str, case_name: str, expected: Mapping[str, object]) -> None:
-    """Fail a case whose ``expected`` block carries nothing but ``invariants``."""
+def assert_case_asserts_something(
+    fixture_stem: str,
+    case_name: str,
+    expected: Mapping[str, object],
+    implemented_invariants: frozenset[str] = frozenset(),
+) -> None:
+    """Fail a case whose ``expected`` block carries nothing but ``invariants``,
+    unless its driver implements every one of them (``implemented_invariants``)."""
     # Invariant blocks in this corpus are DOCUMENTARY: they restate in prose what
     # a concrete directive (span_tree / langfuse_trace / metrics / event_count)
     # already pins, and runners deliberately do not implement most of them. That
@@ -168,7 +174,10 @@ def assert_case_asserts_something(fixture_stem: str, case_name: str, expected: M
     # fixtures whose invariants were their only negative assertion -- and both
     # passed while checking nothing.
     concrete = set(expected) - {"invariants"}
-    if concrete or not expected.get("invariants"):
+    invariants = expected.get("invariants")
+    if concrete or not invariants:
+        return
+    if set(cast("Mapping[str, object]", invariants)) <= implemented_invariants:
         return
     raise AssertionError(
         f"{fixture_stem}::{case_name}: `expected` declares only `invariants` and no concrete "

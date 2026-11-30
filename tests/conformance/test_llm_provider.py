@@ -49,14 +49,13 @@ from openarmature.llm import (
 from ._deferral import skip_if_deferred
 from .harness import (
     assert_error_carries,
-    assert_response_format_absent,
-    assert_system_references_schema,
-    assert_tool_choice_absent,
     match_wire_body,
     read_trace,
     request_body,
 )
-from .harness.capabilities import assert_some_case_ran, report_recognized_skip
+from .harness.capabilities import assert_some_case_ran, capability_skip_reason, report_recognized_skip
+from .harness.mock_messages import FixtureSchemaInvalid
+from .harness.wire import check_wire_includes_body, match_wire_includes
 
 CONFORMANCE_DIR = (
     Path(__file__).resolve().parents[2] / "openarmature-spec" / "spec" / "llm-provider" / "conformance"
@@ -166,6 +165,55 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "079-managed-anthropic-stop-merge": ("Proposal 0108 stop merge; Anthropic provider not implemented"),
     "080-managed-gemini-stop-merge": (
         "Proposal 0108 stop merge; Gemini provider not implemented (0038 not-yet)"
+    ),
+    # ----- v0.18.0 spec-pin bump (v0.119.1 -> v0.121.0) -----------------
+    # Proposal 0128 (spec v0.121.0): Anthropic and Gemini streaming, plus the
+    # empty-content and strip rules that came with it.
+    "084-anthropic-stream-text": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "085-anthropic-stream-tool-input": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "086-anthropic-stream-thinking": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "087-anthropic-stream-unmodeled-events": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "088-anthropic-stream-error-event": (
+        "Anthropic provider not implemented; streaming not implemented (0062)"
+    ),
+    "089-gemini-stream-error-chunk": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "090-gemini-stream-text-usage": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "091-gemini-stream-function-call": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "092-gemini-stream-thought-and-signed-parts": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "093-gemini-stream-safety-finish": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "094-gemini-blocked-prompt-atomic": "Gemini provider not implemented (0038 not-yet)",
+    "095-gemini-blocked-prompt-stream": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "096-anthropic-unmodeled-block-atomic": "Anthropic provider not implemented",
+    "097-gemini-unmodeled-part": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "098-anthropic-stream-truncated": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "099-gemini-stream-truncated": (
+        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
+    ),
+    "100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
+    "101-gemini-empty-structured-output-no-reask": "Gemini provider not implemented (0038 not-yet)",
+    "102-anthropic-refusal-atomic": "Anthropic provider not implemented",
+    "103-anthropic-refusal-streamed": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
+    "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
+    "106-anthropic-foreign-empty-signed-text": "Anthropic provider not implemented",
+    "107-openai-foreign-empty-signed-and-thinking-only": (
+        "OpenAI strip and empty-content rules not implemented yet"
     ),
 }
 
@@ -402,58 +450,50 @@ def _assert_wire_expectations(
     call_spec: Mapping[str, Any],
     captured: list[httpx.Request],
     wire_count_before: int,
-    response_schema: Any,
 ) -> None:
-    """Apply ``expected_wire_request`` literal compare and
-    ``expected_wire_request_checks`` sibling-check blocks. Both
-    operate on the most-recent captured chat-completions request.
-    """
-    expected_wire = cast("Mapping[str, Any] | None", call_spec.get("expected_wire_request"))
-    checks = cast(
-        "Mapping[str, Any] | None",
-        call_spec.get("expected_wire_request_checks"),
-    )
-    if expected_wire is None and checks is None:
-        return
-    last_request = _last_chat_completions_request(captured, wire_count_before)
-    if last_request is None:
-        raise AssertionError(
-            "expected_wire_request[_checks] supplied, but no chat-completions request was captured"
+    """Check the wire-request assertions against the chat-completions
+    requests this call sent."""
+    # conformance-adapter §5.16 (proposal 0127): the mapping form of
+    # `expected_wire_request` and the includes form each assert that exactly
+    # one request was sent; the list form names every request, in order.
+    exact = call_spec.get("expected_wire_request")
+    includes = cast("Mapping[str, Any] | None", call_spec.get("expected_wire_request_includes"))
+    absent = cast("list[str] | None", call_spec.get("expected_wire_request_absent_keys"))
+    count = call_spec.get("expected_wire_request_count")
+    if exact is not None and includes is not None:
+        raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_includes at one position")
+    bodies = [request_body(r) for r in captured[wire_count_before:] if r.url.path == "/v1/chat/completions"]
+    if count is not None:
+        implied = None
+        if includes is not None:
+            implied = 1
+        elif exact is not None:
+            implied = len(cast("list[Any]", exact)) if isinstance(exact, list) else 1
+        if implied is not None and implied != count:
+            raise FixtureSchemaInvalid(
+                f"expected_wire_request_count {count} disagrees with the {implied} request(s) "
+                "the body form names"
+            )
+        assert len(bodies) == count, f"expected_wire_request_count: actual={len(bodies)}, expected={count}"
+    if exact is not None:
+        expected_bodies = cast("list[Any]", exact) if isinstance(exact, list) else [exact]
+        assert len(bodies) == len(expected_bodies), (
+            f"expected_wire_request names {len(expected_bodies)} request(s); the call sent {len(bodies)}"
         )
-    body = request_body(last_request)
-    if expected_wire is not None:
-        match_wire_body(body, expected_wire)
-    if checks is not None:
-        for key, value in checks.items():
-            if key == "response_format_absent":
-                if value is True:
-                    assert_response_format_absent(body)
-            elif key == "tool_choice_absent":
-                if value is True:
-                    assert_tool_choice_absent(body)
-            elif key == "system_message_content_references_schema":
-                if value is True:
-                    if not isinstance(response_schema, dict):
-                        raise AssertionError(
-                            "system_message_content_references_schema "
-                            "requires a dict response_schema on the call"
-                        )
-                    assert_system_references_schema(body, cast("dict[str, Any]", response_schema))
-            elif key.endswith("_absent"):
-                # Generic ``<field>_absent: true`` assertion: the
-                # wire body MUST NOT carry the named field. Used by
-                # fixture 032 (null-skip) to verify unset declared
-                # fields don't serialize as JSON null.
-                if value is True:
-                    field = key[: -len("_absent")]
-                    if field in body:
-                        raise AssertionError(
-                            f"expected_wire_request_checks.{key}: "
-                            f"field {field!r} present in wire body "
-                            f"with value {body[field]!r}"
-                        )
-            else:
-                raise AssertionError(f"unknown expected_wire_request_checks key: {key!r}")
+        for body, want in zip(bodies, expected_bodies, strict=True):
+            match_wire_body(body, want)
+    if includes is not None:
+        check_wire_includes_body(includes)
+        assert len(bodies) == 1, (
+            f"expected_wire_request_includes asserts one request; the call sent {len(bodies)}"
+        )
+        match_wire_includes(bodies[0], includes)
+    if absent is not None:
+        for idx, body in enumerate(bodies):
+            present = [key for key in absent if key in body]
+            assert not present, (
+                f"request {idx} carries {present}, which expected_wire_request_absent_keys excludes"
+            )
 
 
 def _last_chat_completions_request(
@@ -586,6 +626,11 @@ async def test_llm_provider_fixture(fixture_path: Path) -> None:
                 excluded[case_name] = f"per-case deferral: {deferral}"
                 report_recognized_skip(fixture_id, case_name, f"per-case deferral: {deferral}")
                 continue
+            gated = capability_skip_reason(case.get("requires_capability"))
+            if gated is not None:
+                excluded[case_name] = gated
+                report_recognized_skip(fixture_id, case_name, gated)
+                continue
             ran += 1
             try:
                 await _run_one_case(case)
@@ -603,8 +648,10 @@ async def test_llm_provider_fixture(fixture_path: Path) -> None:
 # the rest. The wire assertion still checks the provider sends its bound model.
 def _bound_model(spec: Mapping[str, Any]) -> str:
     for call_spec in _iter_calls(spec):
-        wire = cast("Mapping[str, Any]", call_spec.get("expected_wire_request") or {})
-        model = wire.get("model")
+        wire: Any = call_spec.get("expected_wire_request") or call_spec.get("expected_wire_request_includes")
+        if isinstance(wire, list):
+            wire = cast("list[Any]", wire)[0] if wire else None
+        model = cast("Mapping[str, Any]", wire).get("model") if isinstance(wire, Mapping) else None
         if isinstance(model, str):
             return model
     return "test-model"
@@ -634,7 +681,9 @@ async def _run_one_case(spec: Mapping[str, Any]) -> None:
 _CASE_LEVEL_CALL_KEYS = (
     "expected",
     "expected_wire_request",
-    "expected_wire_request_checks",
+    "expected_wire_request_includes",
+    "expected_wire_request_absent_keys",
+    "expected_wire_request_count",
     "response_schema",
     "retry_middleware",
 )
@@ -750,18 +799,10 @@ async def _run_one_call(
                     "caller_messages_unmodified: messages list mutated by complete()"
                 )
 
-        wire_count_after = len(captured)
-        provider_call_count = wire_count_after - wire_count_before
-        expected_call_count = expected.get("provider_call_count")
-        if expected_call_count is not None:
-            assert provider_call_count == expected_call_count, (
-                f"provider_call_count: actual={provider_call_count}, expected={expected_call_count}"
-            )
         _assert_wire_expectations(
             call_spec=call_spec,
             captured=captured,
             wire_count_before=wire_count_before,
-            response_schema=response_schema,
         )
         return
 
