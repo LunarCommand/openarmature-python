@@ -51,6 +51,7 @@ from openarmature.checkpoint import (
     CheckpointNotFound,
     CheckpointRecord,
     CheckpointRecordInvalid,
+    CheckpointSaveFailed,
     EnclosingFanOutInstance,
     FanOutInstanceProgress,
     FanOutInternalSaveBatching,
@@ -480,6 +481,29 @@ def _abort_after_instance_node(spec: Mapping[str, Any]) -> str | None:
         if "abort_after_instance" in (node_spec.get("fan_out") or {}):
             return node_name
     return None
+
+
+def _assert_injected_abort(error: RuntimeGraphError, abort_node: str) -> None:
+    """Fail unless ``error`` is exactly the harness's injected crash: the abort
+    node's ``node_exception`` over ``CheckpointSaveFailed`` over the sentinel."""
+    # Only this chain may skip the category rule, so a different failure from
+    # the same node cannot pass as the simulated crash.
+    chain: list[BaseException] = []
+    link: BaseException | None = error
+    while link is not None:
+        chain.append(link)
+        link = link.__cause__
+    shape = [type(x).__name__ for x in chain]
+    assert (
+        getattr(error, "category", None) == "node_exception"
+        and raised_from_node(error) == abort_node
+        and len(chain) == 3
+        and isinstance(chain[1], CheckpointSaveFailed)
+        and isinstance(chain[2], _AbortAfterInstance)
+    ), (
+        f"expected the injected crash from {abort_node!r} "
+        f"(NodeException -> CheckpointSaveFailed -> sentinel), got {shape}"
+    )
 
 
 def _assert_first_run_raised_from(expected: Mapping[str, Any], node: str | None) -> None:
@@ -945,7 +969,7 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
             pass
         elif first_run_expected_error is None:
             raise
-        elif capturing._aborted and _abort_after_instance_node(spec) is not None:  # noqa: SLF001
+        elif capturing._aborted and (abort_node := _abort_after_instance_node(spec)) is not None:  # noqa: SLF001
             # The sentinel fired inside a save, so the engine wrapped it as
             # checkpoint_save_failed under the node carrier. That link is where
             # the harness injects the crash, not part of the crash the directive
@@ -954,6 +978,7 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
             assert expected_category == "node_exception", (
                 f"abort_after_instance simulates node_exception; fixture asserts {expected_category!r}"
             )
+            _assert_injected_abort(e, abort_node)
             _assert_first_run_raised_from(first_run_expected_error, raised_from_node(e))
         else:
             expected_category = first_run_expected_error["category"]

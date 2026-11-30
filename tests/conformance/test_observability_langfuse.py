@@ -76,6 +76,7 @@ from .harness.langfuse_real_client import (
     prime_credential_on,
 )
 from .harness.subgraph_placement import resolve_subgraphs
+from .harness.wire import match_by_named_keys
 from .test_observability import _reset_otel_global_tracer_provider
 
 CONFORMANCE_DIR = (
@@ -1118,6 +1119,8 @@ def _build_039_case3(
         item_field="oa_fan_out_item",
         collect_field="picked",
         target_field="picks",
+        # The fixture serializes the instances so beta is the last writer.
+        concurrency=int(fan_out.get("concurrency", 10)),
         instance_middleware=[
             _make_augment_instance_middleware(
                 cast("dict[str, str]", fan_out["augment_metadata_from_field"]), "oa_fan_out_item"
@@ -2996,20 +2999,13 @@ def _assert_observation(
         expected_messages = cast("list[dict[str, Any]]", expected["input_parses_as_messages"])
         # input is the native message-list shape OR a JSON string of it;
         # either way, parse-to-shape MUST succeed and match.
-        parsed = _parse_messages(actual.input)
-        # The actual messages are produced by the LLM provider's
-        # serialize_messages, which carries the full §3 shape
-        # (including ``content`` as either str or block list). Loose
-        # subset compare on role+content for fixture parity.
-        for expected_msg, parsed_msg in zip(expected_messages, parsed, strict=False):
-            assert parsed_msg.get("role") == expected_msg["role"], (
-                f"observation {actual.name!r} input message role mismatch: "
-                f"expected {expected_msg['role']!r}, got {parsed_msg.get('role')!r}"
-            )
-            assert parsed_msg.get("content") == expected_msg["content"], (
-                f"observation {actual.name!r} input message content mismatch: "
-                f"expected {expected_msg['content']!r}, got {parsed_msg.get('content')!r}"
-            )
+        # conformance-adapter §8.4: each message matches by the keys the fixture
+        # names, and the list is complete and in order.
+        match_by_named_keys(
+            _parse_messages(actual.input),
+            expected_messages,
+            label=f"observation {actual.name!r} input messages",
+        )
     if expected.get("input_is_raw_string_with_marker") is True:
         assert isinstance(actual.input, str), (
             f"observation {actual.name!r} input expected raw string, got {type(actual.input).__name__}"

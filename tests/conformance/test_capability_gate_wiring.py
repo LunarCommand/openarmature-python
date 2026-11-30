@@ -14,6 +14,7 @@ from typing import Any, cast
 import pytest
 import yaml
 
+from . import test_llm_provider as llm_runner
 from . import test_observability as otel_runner
 from . import test_observability_langfuse as langfuse_runner
 from .harness.capabilities import RecognizedSkip
@@ -218,6 +219,51 @@ async def test_hand_built_134_runner_consults_the_gate(monkeypatch: pytest.Monke
     )
     await langfuse_runner.test_langfuse_fixture(path)
     assert ran == all_cases[1:]
+
+
+def _spy_llm_runs(monkeypatch: pytest.MonkeyPatch, inject_root: dict[str, Any] | None = None) -> list[str]:
+    """Record the LLM cases that execute; optionally gate the whole fixture."""
+    ran: list[str] = []
+    original_run = llm_runner._run_one_case
+    original_load = llm_runner._load
+
+    async def _recorder(case: Any) -> None:
+        ran.append(case.get("name", "<single>"))
+        await original_run(case)
+
+    def _loader(path: Path) -> dict[str, Any]:
+        spec = original_load(path)
+        if inject_root is not None:
+            spec["requires_capability"] = inject_root
+        return spec
+
+    monkeypatch.setattr(llm_runner, "_run_one_case", _recorder)
+    monkeypatch.setattr(llm_runner, "_load", _loader)
+    return ran
+
+
+async def test_llm_runner_gates_one_case_and_runs_its_sibling(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The declared capability is true, so a gate asking for false excludes the case.
+    ran = _spy_llm_runs(monkeypatch)
+    _patch_load(monkeypatch, llm_runner, {"usage_populated": {"llm_strict_native_schema": False}})
+    await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "006-usage-accounting.yaml")
+    assert ran == ["usage_absent"]
+
+
+async def test_llm_runner_gates_a_single_case_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = _spy_llm_runs(monkeypatch, inject_root={"llm_strict_native_schema": False})
+    with pytest.raises(pytest.skip.Exception, match="llm_strict_native_schema"):
+        await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "001-basic-completion.yaml")
+    assert ran == []
+
+
+async def test_llm_runner_runs_a_single_case_fixture_whose_gate_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-vacuity for the test above: the skip came from the mismatch.
+    ran = _spy_llm_runs(monkeypatch, inject_root={"llm_strict_native_schema": True})
+    await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "001-basic-completion.yaml")
+    assert ran == ["<single>"]
 
 
 def test_otel_runner_rejects_a_gate_it_does_not_implement() -> None:

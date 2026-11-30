@@ -768,6 +768,9 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
             cast("Mapping[str, list[Mapping[str, Any]]] | None", expected.get("trace_records")),
             sinks,
         )
+        # 013 checks the timing record written as the node raised.
+        if "timing_records" in expected:
+            _check_timing_records(expected["timing_records"], sinks)
         if expected.get("no_failure_isolation_event"):
             assert captured_isolation == [], f"expected no FailureIsolatedEvent, got {captured_isolation}"
         return
@@ -882,18 +885,8 @@ async def _run_one(spec: Mapping[str, Any], monkeypatch: pytest.MonkeyPatch) -> 
             spec,
         )
 
-    # Timing record assertions.
     if "timing_records" in expected:
-        # Two shapes the typed harness accepts: dict-of-lists OR a flat list.
-        expected_timing = expected["timing_records"]
-        if isinstance(expected_timing, list):
-            empty: list[TimingRecord] = []
-            actual_flat = next(iter(sinks.timing_records.values()), empty)
-            _assert_timing_records(actual_flat, cast("list[Mapping[str, Any]]", expected_timing))
-        else:
-            timing_dict = cast("Mapping[str, list[Mapping[str, Any]]]", expected_timing)
-            for name, expected_recs in timing_dict.items():
-                _assert_timing_records(sinks.timing_records.get(name, []), expected_recs)
+        _check_timing_records(expected["timing_records"], sinks)
 
     if "observer_events" in expected:
         _assert_observer_events(expected["observer_events"], observer_runs, implicit_runs)
@@ -1257,6 +1250,18 @@ def _check_trace_records(
                 assert actual_rec.pre_seen == expected_rec["pre_seen"]
             if "post_seen" in expected_rec:
                 assert actual_rec.post_seen == expected_rec["post_seen"]
+
+
+def _check_timing_records(expected_timing: Any, sinks: CaptureSinks) -> None:
+    # Two shapes: a flat list for the only sink, or lists keyed by sink name.
+    if isinstance(expected_timing, list):
+        empty: list[TimingRecord] = []
+        actual_flat = next(iter(sinks.timing_records.values()), empty)
+        _assert_timing_records(actual_flat, cast("list[Mapping[str, Any]]", expected_timing))
+        return
+    timing_dict = cast("Mapping[str, list[Mapping[str, Any]]]", expected_timing)
+    for name, expected_recs in timing_dict.items():
+        _assert_timing_records(sinks.timing_records.get(name, []), expected_recs)
 
 
 def _assert_timing_records(

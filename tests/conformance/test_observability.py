@@ -3672,6 +3672,14 @@ async def _run_fixture_008_case(case: Mapping[str, Any]) -> None:
             assert parent_iid is not None and _invocation_id_of(inv) == parent_iid, (
                 "each detached instance invocation span MUST share the parent's invocation_id"
             )
+        # The expected tree describes the parent trace alone, so the instance
+        # traces' roots must not count as stray roots.
+        parent_spans = [s for s in spans if cast("Any", s.context).trace_id == parent_trace_id]
+        _assert_span_tree_matches(
+            parent_spans,
+            _exporter_roots(parent_spans),
+            cast("list[dict[str, Any]]", cast("Mapping[str, Any]", case["expected"])["span_tree"]),
+        )
         return
 
     if case_name == "detached_subgraph_raises_error_status_on_both_spans":

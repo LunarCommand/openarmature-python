@@ -639,6 +639,10 @@ async def test_llm_provider_fixture(fixture_path: Path) -> None:
         assert_some_case_ran(fixture_id, ran, excluded)
         return
 
+    # A single-case fixture has no siblings to abandon, so its gate is a real skip.
+    gated = capability_skip_reason(spec.get("requires_capability"))
+    if gated is not None:
+        pytest.skip(f"{fixture_id}: {gated}")
     await _run_one_case(spec)
 
 
