@@ -274,24 +274,23 @@ class FanOutSpec(_AllowExtras):
     @model_validator(mode="before")
     @classmethod
     def _normalize_instance_middleware(cls, data: Any) -> Any:
-        """Normalize the two YAML shapes for ``instance_middleware`` entries.
+        """Accept ``instance_middleware`` entries in either YAML shape.
 
-        Existing fixtures (e.g., 021) use the explicit-tag form::
+        The explicit-tag form::
 
             instance_middleware:
               - type: retry
                 max_attempts: 3
 
-        proposal-0009 fixture 053 uses the key-as-tag form::
+        and the key-as-tag form::
 
             instance_middleware:
               - retry:
                   max_attempts: 3
 
-        Both are valid YAML descriptions of the same configuration.
-        Rewrite the second shape into the first BEFORE the
-        discriminated union validates so downstream parsing sees a
-        uniform shape.
+        describe the same configuration. Rewrite the second into the first
+        before the discriminated union validates, so downstream parsing sees
+        one shape.
         """
         if not isinstance(data, dict):
             return data
