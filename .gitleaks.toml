@@ -1,0 +1,10 @@
+[extend]
+useDefault = true
+
+# The default generic-api-key rule catches a Langfuse secret key only when the
+# value scores high enough on entropy; this rule matches it by prefix.
+[[rules]]
+id = "langfuse-secret-key"
+description = "Langfuse secret key"
+regex = '''\bsk-lf-[A-Za-z0-9-]{20,}'''
+keywords = ["sk-lf-"]

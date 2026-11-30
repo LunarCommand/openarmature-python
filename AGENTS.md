@@ -146,6 +146,9 @@ while asserting nothing, and three deferral reasons were wrong.
   next diff.
 - `pytest-asyncio` with `asyncio_mode = "auto"` — `async def test_...`
   works with no decorator.
+- gitleaks scans staged changes in pre-commit and the full history in
+  CI. A blocked commit names the rule and file; rules and any allowlist
+  live in `.gitleaks.toml`.
 
 ## Common commands
 
