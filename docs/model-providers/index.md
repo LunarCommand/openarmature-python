@@ -12,10 +12,12 @@ providers, providers do the wire work.
   format (`POST /v1/chat/completions`). Talks to OpenAI itself plus
   the local servers that adopt the same format (vLLM, LM Studio,
   llama.cpp). One Provider class covers most real-world deployments.
+- **`AnthropicProvider`**: implements the Anthropic Messages API
+  (`POST /v1/messages`), with thinking blocks passed through for
+  extended-thinking conversations. See [Anthropic](anthropic.md).
 
-For wire formats that aren't OpenAI Chat Completions (Anthropic
-Messages, Bedrock, gateways with custom shapes), write your own.
-See [Authoring a Provider](authoring.md).
+For other wire formats (Bedrock, gateways with custom shapes), write
+your own. See [Authoring a Provider](authoring.md).
 
 ## The contract
 
@@ -205,6 +207,9 @@ nodes call it inside their bodies.
 
 ## Where to next
 
+- **[Anthropic](anthropic.md)**: what differs on the Anthropic
+  Messages API: required `max_tokens`, block-list replies, extended
+  thinking, and what is not supported yet.
 - **[Self-hosted vLLM](vllm.md)**: configure `OpenAIProvider` to
   talk to a self-hosted vLLM server. Covers the base-URL contract,
   the legacy-server fallback flag, the `gen_ai.system` override,

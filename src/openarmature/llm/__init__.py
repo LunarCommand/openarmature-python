@@ -4,8 +4,9 @@
 """openarmature.llm: LLM provider abstraction.
 
 Public surface: typed ``Message`` / ``Tool`` / ``Response``, the
-``Provider`` Protocol, the canonical error categories, and an
-OpenAI-compatible provider. Users write::
+``Provider`` Protocol, the canonical error categories, an
+OpenAI-compatible provider and an Anthropic Messages provider. Users
+write::
 
     from openarmature.llm import (
         AssistantMessage,
@@ -75,7 +76,7 @@ from .provider import (
     validate_tool_choice,
     validate_tools,
 )
-from .providers import OpenAIProvider, classify_http_error, parse_retry_after
+from .providers import AnthropicProvider, OpenAIProvider, classify_http_error, parse_retry_after
 from .response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage
 
 if TYPE_CHECKING:
@@ -86,6 +87,7 @@ if TYPE_CHECKING:
     from .retry import LlmRetryConfig
 
 __all__ = [
+    "AnthropicProvider",
     "PROVIDER_AUTHENTICATION",
     "PROVIDER_INVALID_MODEL",
     "PROVIDER_INVALID_REQUEST",

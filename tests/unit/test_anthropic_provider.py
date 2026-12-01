@@ -1,0 +1,355 @@
+"""AnthropicProvider behavior the conformance fixtures do not reach.
+
+Fixtures 033 to 039, 042, 055, 070, 078, 079, 096, 102 and 106 cover the
+request, response and error tables. These cover construction, the key
+handling, ready(), the structured-output rejection, and the edge rows the
+fixtures leave out.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from openarmature.llm import (
+    AnthropicProvider,
+    AssistantMessage,
+    LlmProviderError,
+    ProviderAuthentication,
+    ProviderInvalidModel,
+    ProviderInvalidRequest,
+    ProviderInvalidResponse,
+    ProviderRateLimit,
+    RuntimeConfig,
+    TextBlock,
+    ThinkingBlock,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
+
+_KEY = "sk-ant-test-0000"
+_SECRET = SecretStr(_KEY)
+_CONFIG = RuntimeConfig(max_tokens=64)
+
+
+def _reply(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "type": "message",
+        "id": "msg_1",
+        "model": "claude-test",
+        "role": "assistant",
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 3, "output_tokens": 1},
+    }
+    body.update(overrides)
+    return body
+
+
+def _provider(
+    requests: list[httpx.Request],
+    *,
+    status: int = 200,
+    body: Any = None,
+    headers: dict[str, str] | None = None,
+    api_key: SecretStr | None = _SECRET,
+) -> AnthropicProvider:
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(status, json=_reply() if body is None else body, headers=headers or {})
+
+    return AnthropicProvider(
+        model="claude-test", api_key=api_key, base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+
+
+async def _complete(provider: AnthropicProvider, messages: list[Any], **kwargs: Any) -> Any:
+    try:
+        return await provider.complete(messages, config=kwargs.pop("config", _CONFIG), **kwargs)
+    finally:
+        await provider.aclose()
+
+
+def _sent(requests: list[httpx.Request]) -> dict[str, Any]:
+    [request] = requests
+    return json.loads(request.content)
+
+
+# ---------------------------------------------------------------------------
+# Construction and the key
+# ---------------------------------------------------------------------------
+
+
+def test_the_key_must_be_a_secret_str() -> None:
+    with pytest.raises(TypeError, match="SecretStr"):
+        AnthropicProvider(model="m", api_key=_KEY)  # pyright: ignore[reportArgumentType]
+
+
+def test_a_base_url_ending_in_v1_is_rejected() -> None:
+    with pytest.raises(ValueError, match="/v1"):
+        AnthropicProvider(model="m", base_url="https://api.anthropic.com/v1/")
+
+
+async def test_the_key_and_version_go_on_each_request_but_not_the_client_defaults() -> None:
+    requests: list[httpx.Request] = []
+    provider = _provider(requests)
+    # httpx masks only Authorization-style headers in reprs, so the key must
+    # not sit in the client's default headers.
+    assert _KEY not in repr(provider._client.headers)  # pyright: ignore[reportPrivateUsage]
+    await _complete(provider, [UserMessage(content="hi")])
+    [request] = requests
+    assert request.url.path == "/v1/messages"
+    assert request.headers["x-api-key"] == _KEY
+    assert request.headers["anthropic-version"] == "2023-06-01"
+
+
+async def test_no_key_sends_no_key_header() -> None:
+    requests: list[httpx.Request] = []
+    await _complete(_provider(requests, api_key=None), [UserMessage(content="hi")])
+    assert "x-api-key" not in requests[0].headers
+
+
+# ---------------------------------------------------------------------------
+# ready()
+# ---------------------------------------------------------------------------
+
+
+async def test_ready_fetches_the_bound_models_record() -> None:
+    requests: list[httpx.Request] = []
+    provider = _provider(requests, body={"type": "model", "id": "claude-test"})
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+    assert requests[0].method == "GET"
+    assert requests[0].url.path == "/v1/models/claude-test"
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "error"),
+    [
+        (
+            404,
+            {"type": "error", "error": {"type": "not_found_error", "message": "model: x"}},
+            ProviderInvalidModel,
+        ),
+        (
+            401,
+            {"type": "error", "error": {"type": "authentication_error", "message": "bad key"}},
+            ProviderAuthentication,
+        ),
+        (200, ["not", "an", "object"], ProviderInvalidResponse),
+    ],
+)
+async def test_ready_maps_a_failure(status: int, body: Any, error: type[Exception]) -> None:
+    provider = _provider([], status=status, body=body)
+    try:
+        with pytest.raises(error):
+            await provider.ready()
+    finally:
+        await provider.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Structured output is rejected before sending
+# ---------------------------------------------------------------------------
+
+
+async def test_a_response_schema_is_rejected_before_sending() -> None:
+    requests: list[httpx.Request] = []
+    with pytest.raises(ProviderInvalidRequest, match="response_schema"):
+        await _complete(_provider(requests), [UserMessage(content="hi")], response_schema={"type": "object"})
+    assert requests == []
+
+
+# ---------------------------------------------------------------------------
+# Request rows the fixtures leave out
+# ---------------------------------------------------------------------------
+
+
+async def test_string_content_beside_tool_calls_goes_out_as_a_text_block() -> None:
+    requests: list[httpx.Request] = []
+    history = [
+        UserMessage(content="Weather?"),
+        AssistantMessage(
+            content="Checking.", tool_calls=[ToolCall(id="t1", name="w", arguments={"c": "SF"})]
+        ),
+        ToolMessage(content="72F", tool_call_id="t1"),
+        UserMessage(content="And tomorrow?"),
+    ]
+    await _complete(_provider(requests), history)
+    messages = _sent(requests)["messages"]
+    assert messages[1] == {
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Checking."},
+            {"type": "tool_use", "id": "t1", "name": "w", "input": {"c": "SF"}},
+        ],
+    }
+    # The tool result and the next user message stay separate messages.
+    assert messages[2] == {
+        "role": "user",
+        "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "72F"}],
+    }
+    assert messages[3] == {"role": "user", "content": "And tomorrow?"}
+
+
+async def test_consecutive_tool_results_collapse_into_one_user_message() -> None:
+    # No fixture sends two tool results in a row; this kills a mapping that
+    # gives each its own user message.
+    requests: list[httpx.Request] = []
+    calls = [ToolCall(id="t1", name="w", arguments={}), ToolCall(id="t2", name="w", arguments={})]
+    history = [
+        UserMessage(content="Two cities?"),
+        AssistantMessage(content="", tool_calls=calls),
+        ToolMessage(content="72F", tool_call_id="t1"),
+        ToolMessage(content="55F", tool_call_id="t2"),
+    ]
+    await _complete(_provider(requests), history)
+    assert _sent(requests)["messages"][2] == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "72F"},
+            {"type": "tool_result", "tool_use_id": "t2", "content": "55F"},
+        ],
+    }
+
+
+async def test_a_config_without_max_tokens_is_rejected_before_sending() -> None:
+    # Fixture 038 omits the config entirely; this covers a config that sets
+    # other fields but not max_tokens.
+    requests: list[httpx.Request] = []
+    with pytest.raises(ProviderInvalidRequest, match="max_tokens"):
+        await _complete(
+            _provider(requests), [UserMessage(content="q")], config=RuntimeConfig(temperature=0.5)
+        )
+    assert requests == []
+
+
+async def test_an_unsigned_thinking_block_goes_out_without_a_signature_key() -> None:
+    requests: list[httpx.Request] = []
+    history = [
+        UserMessage(content="q"),
+        AssistantMessage(content=[ThinkingBlock(text="hmm"), TextBlock(text="A.")]),
+        UserMessage(content="r"),
+    ]
+    await _complete(_provider(requests), history)
+    assert _sent(requests)["messages"][1]["content"][0] == {"type": "thinking", "thinking": "hmm"}
+
+
+@pytest.mark.parametrize(
+    ("config", "stop"),
+    [
+        # A string extra beside a declared list is malformed and ignored.
+        (RuntimeConfig(max_tokens=8, stop_sequences=["A"], extras={"stop_sequences": "B"}), ["A"]),
+        # With nothing declared, the extra is unmanaged and rides untouched.
+        (RuntimeConfig(max_tokens=8, extras={"stop_sequences": "B"}), "B"),
+    ],
+)
+async def test_an_extras_stop_sequences_string(config: RuntimeConfig, stop: Any) -> None:
+    requests: list[httpx.Request] = []
+    await _complete(_provider(requests), [UserMessage(content="q")], config=config)
+    assert _sent(requests)["stop_sequences"] == stop
+
+
+@pytest.mark.parametrize("key", ["system", "model", "messages", "tools", "tool_choice"])
+async def test_an_extras_structural_key_is_rejected(key: str) -> None:
+    requests: list[httpx.Request] = []
+    config = RuntimeConfig(max_tokens=8, extras={key: "x"})
+    with pytest.raises(ProviderInvalidRequest, match=key):
+        await _complete(_provider(requests), [UserMessage(content="q")], config=config)
+    assert requests == []
+
+
+# ---------------------------------------------------------------------------
+# Response rows the fixtures leave out
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "finish_reason"),
+    [("pause_turn", "stop"), ("stop_sequence", "stop"), ("max_tokens", "length"), ("brand_new", "error")],
+)
+async def test_a_stop_reason_maps(stop_reason: str, finish_reason: str) -> None:
+    response = await _complete(
+        _provider([], body=_reply(stop_reason=stop_reason)), [UserMessage(content="q")]
+    )
+    assert response.finish_reason == finish_reason
+    assert response.raw["stop_reason"] == stop_reason
+
+
+async def test_an_empty_signed_thinking_block_is_kept() -> None:
+    body = _reply(
+        content=[{"type": "thinking", "thinking": "", "signature": "sig"}, {"type": "text", "text": "Done."}]
+    )
+    response = await _complete(_provider([], body=body), [UserMessage(content="q")])
+    assert response.message.content == [ThinkingBlock(text="", signature="sig"), TextBlock(text="Done.")]
+
+
+async def test_an_empty_unsigned_thinking_block_is_an_invalid_response() -> None:
+    body = _reply(content=[{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Done."}])
+    with pytest.raises(ProviderInvalidResponse):
+        await _complete(_provider([], body=body), [UserMessage(content="q")])
+
+
+async def test_unreadable_tool_input_is_invalid_except_under_error() -> None:
+    content = [{"type": "tool_use", "id": "t1", "name": "w", "input": "not-an-object"}]
+    with pytest.raises(ProviderInvalidResponse, match="input"):
+        await _complete(
+            _provider([], body=_reply(content=content, stop_reason="tool_use")), [UserMessage(content="q")]
+        )
+    response = await _complete(
+        _provider([], body=_reply(content=content, stop_reason="??")), [UserMessage(content="q")]
+    )
+    assert response.finish_reason == "error"
+    assert response.message.tool_calls == [ToolCall(id="t1", name="w", arguments=None)]
+
+
+async def test_a_reply_without_usage_reports_none() -> None:
+    body = _reply()
+    del body["usage"]
+    response = await _complete(_provider([], body=body), [UserMessage(content="q")])
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (
+        None,
+        None,
+        None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Error rows the fixtures leave out
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "error_type", "message", "category"),
+    [
+        (404, "not_found_error", "no such endpoint", "provider_unavailable"),
+        (502, "api_error", "bad gateway", "provider_unavailable"),
+        (
+            400,
+            "invalid_request_error",
+            "this model does not support PDF documents",
+            "provider_unsupported_content_block",
+        ),
+    ],
+)
+async def test_an_error_row(status: int, error_type: str, message: str, category: str) -> None:
+    body = {"type": "error", "error": {"type": error_type, "message": message}}
+    with pytest.raises(LlmProviderError) as excinfo:
+        await _complete(_provider([], status=status, body=body), [UserMessage(content="q")])
+    assert excinfo.value.category == category
+
+
+async def test_a_rate_limit_carries_retry_after() -> None:
+    body = {"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}}
+    with pytest.raises(ProviderRateLimit) as excinfo:
+        await _complete(
+            _provider([], status=429, body=body, headers={"retry-after": "7"}), [UserMessage(content="q")]
+        )
+    assert excinfo.value.retry_after == 7.0

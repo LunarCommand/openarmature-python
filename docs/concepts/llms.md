@@ -723,7 +723,8 @@ else:
 ```
 
 `OpenAIProvider` never returns thinking blocks, so its replies are
-always strings.
+always strings. `AnthropicProvider` always returns a list, even for a
+text-only reply; see [Anthropic](../model-providers/anthropic.md).
 
 To continue the conversation, append the assistant message as you
 received it. The provider that issued the blocks checks them on the

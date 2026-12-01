@@ -227,9 +227,9 @@ def _spy_llm_runs(monkeypatch: pytest.MonkeyPatch, inject_root: dict[str, Any] |
     original_run = llm_runner._run_one_case
     original_load = llm_runner._load
 
-    async def _recorder(case: Any) -> None:
+    async def _recorder(case: Any, *, mapping: str | None) -> None:
         ran.append(case.get("name", "<single>"))
-        await original_run(case)
+        await original_run(case, mapping=mapping)
 
     def _loader(path: Path) -> dict[str, Any]:
         spec = original_load(path)

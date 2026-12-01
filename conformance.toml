@@ -254,7 +254,7 @@ since = "0.10.0"
 [proposals."0037"]
 status = "partial"
 since = "0.18.0"
-note = "Anthropic Messages mapping, partly implemented. Done: thinking and redacted-thinking blocks on assistant messages (llm-provider 3.1.4 / 3.1.5), which the OpenAI mapping strips on send (8.1.1); fixture 043 runs. Missing: the 8.2 Anthropic provider itself (request, response, errors and structured output), so fixtures 033 to 042 stay deferred."
+note = "Anthropic Messages mapping, partly implemented. Done: thinking and redacted-thinking blocks on assistant messages (llm-provider 3.1.4 / 3.1.5), which the OpenAI mapping strips on send (8.1.1); AnthropicProvider for atomic calls, with the 8.2.1 request (system extraction, the tool-role collapse, content blocks, tool_choice, RuntimeConfig and its managed fields, wire-byte stability), the 8.2.2 response and the 8.2.3 errors. Fixtures 033 to 039, 042, 043, 055, 070 and 079 run, with 078's unstreamed cases. Missing: 8.2.5 structured output, so fixtures 040 and 041 stay deferred and a response_schema call is rejected before sending. Streaming is proposal 0062."
 
 [proposals."0039"]
 status = "implemented"
