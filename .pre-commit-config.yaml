@@ -14,6 +14,13 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
 
+  # pre-commit builds gitleaks from source, fetching a Go toolchain into its
+  # own cache the first time the hook runs.
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.17.1
     hooks:
