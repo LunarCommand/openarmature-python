@@ -57,6 +57,21 @@ def test_an_empty_block_is_valid_only_when_signed() -> None:
     assert TextBlock(text="", signature="sig").text == ""
     with pytest.raises(ValidationError, match="non-empty"):
         TextBlock(text="")
+    for empty_token in (TextBlock, ThinkingBlock):
+        with pytest.raises(ValidationError, match="non-empty"):
+            empty_token(text="", signature="")
+
+
+def test_an_unsigned_text_block_dumps_without_a_signature_key() -> None:
+    # rendered_hash and checkpointed state are built from this dump, so an
+    # unsigned block's dump keeps the shape it had before the field existed.
+    assert TextBlock(text="x").model_dump(mode="json") == {"type": "text", "text": "x"}
+    assert UserMessage(content=[TextBlock(text="x")]).model_dump(mode="json")["content"] == [
+        {"type": "text", "text": "x"}
+    ]
+    signed = TextBlock(text="x", signature="s")
+    assert signed.model_dump(mode="json") == {"type": "text", "text": "x", "signature": "s"}
+    assert TextBlock.model_validate(signed.model_dump()) == signed
 
 
 def test_an_assistant_message_carries_a_block_list() -> None:
@@ -187,7 +202,7 @@ def test_input_messages_carry_a_text_blocks_signature() -> None:
     ("content", "expected"),
     [
         pytest.param([_THOUGHT, TextBlock(text="4"), TextBlock(text="2.")], "42.", id="text-blocks-joined"),
-        pytest.param([_THOUGHT, _REDACTED], None, id="no-text"),
+        pytest.param([_THOUGHT, _REDACTED], "", id="no-text"),
     ],
 )
 async def test_output_content_is_the_text_of_a_block_list(

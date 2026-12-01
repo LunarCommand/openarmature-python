@@ -107,9 +107,15 @@ class MyProvider:
         wire_msg = choice["message"]
         usage = payload.get("usage", {})
 
+        message = AssistantMessage(content=wire_msg.get("content") or "")
+        finish_reason = choice["finish_reason"]
+        # An empty reply is valid only when the response was cut short.
+        if not message.content and finish_reason not in ("content_filter", "length", "error"):
+            raise ProviderInvalidResponse("response has no content and no tool calls")
+
         return Response(
-            message=AssistantMessage(content=wire_msg.get("content") or ""),
-            finish_reason=choice["finish_reason"],
+            message=message,
+            finish_reason=finish_reason,
             usage=Usage(
                 # All three fields are required; pass ``None`` when
                 # the provider doesn't report usage.
@@ -131,6 +137,8 @@ def _msg_to_wire(msg: Message) -> dict[str, Any]:
         content = msg.content
         if not isinstance(content, str):
             content = "".join(b.text for b in content if isinstance(b, TextBlock))
+        if not content and not msg.tool_calls:
+            raise ProviderInvalidRequest("assistant message: no text left to send")
         return {"role": "assistant", "content": content}
     if isinstance(msg, ToolMessage):
         return {
@@ -164,7 +172,13 @@ When you ship a Provider, the following must hold:
       list-level invariants (non-empty list; `system` is optional
       but, when present, must be the first message; last must be
       `user` or `tool`; every `tool_call_id` matches an earlier
-      assistant `ToolCall.id`).
+      assistant `ToolCall.id`; no assistant message has empty content
+      and no tool calls).
+- [ ] If your wire has no form for thinking blocks or text-block
+      signatures, drop them before sending, along with any empty
+      `TextBlock` that only carried a signature. When that leaves an
+      assistant message with no text and no tool calls, raise
+      `ProviderInvalidRequest` rather than sending an empty turn.
 - [ ] Call `validate_tools(tools)` if tools are accepted
       (duplicate-name check).
 
@@ -196,6 +210,12 @@ delegates.
 - [ ] If the wire format reports a refusal apart from the content,
       as OpenAI's `refusal` field does, return `"content_filter"`
       with the refusal text as the message's content (§8.1.2).
+- [ ] A response with no content and no tool calls is valid only
+      with `"content_filter"`, `"length"` or `"error"`, and its
+      content is then `""`, not an empty list. With any other finish
+      reason, raise `ProviderInvalidResponse`. `Response` rejects such
+      a message with a pydantic `ValidationError`, so check before you
+      build it.
 
 ## Beyond the skeleton
 
@@ -332,7 +352,10 @@ of:
               latency_ms=latency_ms,
               finish_reason=response.finish_reason,
               input_messages=serialized_messages,
-              output_content=response_text or None,
+              # None only for a tool-call-only reply; a cut-short "" stays.
+              output_content=(
+                  None if response.message.tool_calls and not response_text else response_text
+              ),
               output_tool_calls=list(response.message.tool_calls or []),
               request_params=request_params,
               request_extras=request_extras,

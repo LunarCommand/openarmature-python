@@ -1483,15 +1483,10 @@ async def test_complete_structured_output_failure_event_carries_response_surface
     assert ev.error_message != str(excinfo.value)
 
 
-def test_structured_output_builder_projects_empty_content_to_none() -> None:
-    # Proposal 0082 cross-observer parity (defensive): a structured failure whose
-    # output_content is empty projects output_content to None in the built event
-    # (like the success path's `content or None`), so both observers omit it
-    # identically rather than one rendering "" and the other dropping it on a
-    # truthiness gate. The OpenAI wire can't currently produce empty content on
-    # the structured path -- an empty assistant message with no tool calls fails
-    # earlier as provider_invalid_response, and a tool_calls response skips
-    # structured validation -- so this pins the projection at the builder.
+def test_structured_output_builder_mirrors_empty_content() -> None:
+    # graph-engine §6: the failed event mirrors the error's output_content, ""
+    # included (a response cut short with no content). The observers omit an
+    # empty output themselves.
 
     provider = OpenAIProvider(base_url="http://test", model="m", api_key="k")
     exc = StructuredOutputInvalid(
@@ -1507,7 +1502,7 @@ def test_structured_output_builder_projects_empty_content_to_none() -> None:
         token_budget=None,
     )
     assert event.error_category == "structured_output_invalid"
-    assert event.output_content is None
+    assert event.output_content == ""
 
 
 async def test_a_refusal_beside_tool_calls_leaves_the_message_as_sent() -> None:

@@ -9,6 +9,7 @@ cover them on the OpenAI mapping.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 from typing import Any
@@ -17,7 +18,9 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from openarmature.graph.events import LlmCompletionEvent, LlmFailedEvent, LlmRetryAttemptEvent
 from openarmature.graph.middleware import deterministic_backoff
+from openarmature.graph.observer import ObserverEvent
 from openarmature.llm import (
     AssistantMessage,
     LlmRetryConfig,
@@ -30,6 +33,7 @@ from openarmature.llm import (
     Usage,
     UserMessage,
 )
+from openarmature.observability.correlation import _reset_active_dispatch, _set_active_dispatch
 
 _SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -37,6 +41,11 @@ _SCHEMA: dict[str, Any] = {
     "required": ["name"],
 }
 _USAGE = Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1)
+_WIRE_CALL: dict[str, Any] = {
+    "id": "call_1",
+    "type": "function",
+    "function": {"name": "lookup", "arguments": "{}"},
+}
 
 
 def _provider(
@@ -109,6 +118,33 @@ async def test_a_malformed_message_cut_short_is_invalid(content: Any, message_fi
             await provider.complete([UserMessage(content="hi")])
     finally:
         await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "content", "message_fields", "expected_content", "expected_calls"),
+    [
+        pytest.param(
+            "tool_calls", [{"type": "text"}], {"tool_calls": [_WIRE_CALL]}, "", 1, id="list-beside-calls"
+        ),
+        pytest.param("stop", "hi", {"tool_calls": False}, "hi", 0, id="false-calls-beside-text"),
+    ],
+)
+async def test_a_malformed_field_beside_usable_content_reads_as_empty(
+    finish_reason: str,
+    content: Any,
+    message_fields: dict[str, Any],
+    expected_content: str,
+    expected_calls: int,
+) -> None:
+    # The type check applies only when nothing else is left; these kill a
+    # check that rejects every wrong-typed field.
+    provider = _provider([], finish_reason, content, **message_fields)
+    try:
+        response = await provider.complete([UserMessage(content="hi")])
+    finally:
+        await provider.aclose()
+    assert response.message.content == expected_content
+    assert len(response.message.tool_calls or []) == expected_calls
 
 
 async def test_an_empty_stop_response_with_a_schema_is_still_an_invalid_response() -> None:
@@ -190,3 +226,41 @@ async def test_a_signed_text_block_goes_out_without_its_signature() -> None:
     finally:
         await provider.aclose()
     assert bodies[0]["messages"][1] == {"role": "assistant", "content": "Ready."}
+
+
+async def _events_of(provider: OpenAIProvider, **kwargs: Any) -> list[ObserverEvent]:
+    events: list[ObserverEvent] = []
+    token = _set_active_dispatch(events.append)
+    try:
+        with contextlib.suppress(StructuredOutputInvalid):
+            await provider.complete([UserMessage(content="hi")], **kwargs)
+    finally:
+        _reset_active_dispatch(token)
+        await provider.aclose()
+    return events
+
+
+async def test_the_completion_event_carries_the_empty_content() -> None:
+    # Kills projecting "" to None on the success path; None is kept for a
+    # tool-call-only reply.
+    [cut_short] = [
+        e for e in await _events_of(_provider([], "length", None)) if isinstance(e, LlmCompletionEvent)
+    ]
+    assert cut_short.output_content == ""
+    tool_only = _provider([], "tool_calls", None, tool_calls=[_WIRE_CALL])
+    [calls] = [e for e in await _events_of(tool_only) if isinstance(e, LlmCompletionEvent)]
+    assert calls.output_content is None
+
+
+async def test_the_failure_events_mirror_an_empty_structured_output() -> None:
+    # Kills projecting the error's "" to None on the failed and attempt events.
+    events = await _events_of(
+        _provider([], "length", None),
+        response_schema=_SCHEMA,
+        retry=LlmRetryConfig(max_attempts=2, backoff=deterministic_backoff(0)),
+    )
+    [failed] = [e for e in events if isinstance(e, LlmFailedEvent)]
+    assert failed.error_category == "structured_output_invalid"
+    assert failed.output_content == ""
+    attempts = [e for e in events if isinstance(e, LlmRetryAttemptEvent)]
+    assert [a.output_content for a in attempts] == [""]

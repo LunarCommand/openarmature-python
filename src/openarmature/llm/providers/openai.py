@@ -864,12 +864,8 @@ def _wire_to_assistant_message(wire: dict[str, Any], *, lenient_args: bool) -> A
     """
     # Spec llm-provider §3: validation under finish_reason "error".
     content_raw = wire.get("content")
-    if content_raw is not None and not isinstance(content_raw, str):
-        raise ProviderInvalidResponse("message.content is neither a string nor null")
-    content: str = content_raw or ""
+    content: str = content_raw if isinstance(content_raw, str) else ""
     tool_calls_raw = wire.get("tool_calls")
-    if tool_calls_raw is not None and not isinstance(tool_calls_raw, list):
-        raise ProviderInvalidResponse("message.tool_calls is neither a list nor null")
     raw_tool_calls = cast("list[Any]", tool_calls_raw or [])
     parsed_tool_calls: list[ToolCall] = []
     for raw in raw_tool_calls:
@@ -902,6 +898,13 @@ def _wire_to_assistant_message(wire: dict[str, Any], *, lenient_args: bool) -> A
                     f"tool_call.function.arguments is not valid JSON: {arguments_str!r}"
                 ) from None
         parsed_tool_calls.append(ToolCall(id=tc_id, name=name, arguments=arguments))
+    # A wrong-typed field reads as empty. With nothing else left, the message
+    # would pass as a cut-short empty response, so it is malformed instead.
+    if not content and not parsed_tool_calls:
+        if content_raw is not None and not isinstance(content_raw, str):
+            raise ProviderInvalidResponse("message.content is neither a string nor null")
+        if tool_calls_raw is not None and not isinstance(tool_calls_raw, list):
+            raise ProviderInvalidResponse("message.tool_calls is neither a list nor null")
     return AssistantMessage(
         content=content,
         tool_calls=parsed_tool_calls or None,

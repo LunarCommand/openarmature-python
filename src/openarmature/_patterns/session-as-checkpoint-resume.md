@@ -84,6 +84,13 @@ async def handle_turn(session_id: str, user_input: str) -> str:
 Redis, a flat file, whatever); the checkpointer holds the OA-side
 state and the session table holds the join keys.
 
+The history persists from turn to turn, so check each reply before a
+node appends it. A reply cut short, with `finish_reason` `"length"`,
+`"content_filter"` or `"error"`, can have empty content and no tool
+calls, and every later turn's `complete()` rejects a history that
+holds one. Leave it out, or replace it with the text you want that
+turn to say.
+
 ## When this is the right pattern
 
 - Your application has long-lived sessions with multiple LLM turns

@@ -1795,10 +1795,9 @@ class OTelObserver:
                 span.set_attribute("gen_ai.response.id", event.response_id)
             if event.response_model is not None:
                 span.set_attribute("gen_ai.response.model", event.response_model)
-        # §5.5.1 output payload. Assistant messages with empty content
-        # (tool-call-only responses) MUST NOT emit this attribute per
-        # spec — ``output_content`` is already None in that case (see
-        # provider.py).
+        # §5.5.1 output payload. Empty content MUST NOT emit this attribute:
+        # ``output_content`` is None for a tool-call-only reply and "" for a
+        # cut-short one.
         if not self.disable_provider_payload and event.output_content:
             attrs_out = _truncate_for_attribute(event.output_content, self.payload_max_bytes)
             span.set_attribute("openarmature.llm.output.content", attrs_out)

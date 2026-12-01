@@ -47,7 +47,12 @@ MAX_TURNS = 5
 
 async def call_llm(s: AgentState) -> dict:
     response = await provider.complete(s.messages, tools=TOOLS)
-    return {"messages": [response], "turn": s.turn + 1}
+    reply = response.message
+    # A reply cut short can be empty, and a later call rejects an empty
+    # assistant turn, so it stays out of the history.
+    if not reply.content and not reply.tool_calls:
+        return {"turn": s.turn + 1}
+    return {"messages": [reply], "turn": s.turn + 1}
 
 
 async def dispatch_tools(s: AgentState) -> dict:
@@ -90,6 +95,12 @@ graph = builder.compile()
 The `MAX_TURNS` cap prevents runaway loops; the conditional edge
 short-circuits to `present` when the cap is hit or when the model
 returns no `tool_calls`.
+
+`call_llm` leaves out a reply with no content and no tool calls. A
+reply cut short by `finish_reason` `"length"`, `"content_filter"` or
+`"error"` can be one, and the next `complete()` would reject a history
+that holds it. The last message is then not an assistant message
+with tool calls, so the loop routes to `present`.
 
 See [`examples/tool-use`](https://openarmature.ai/examples/tool-use/) for a
 runnable version with full tool definitions, defensive handling
