@@ -739,10 +739,10 @@ that turn should say and replace it in the history you send.
 A `TextBlock` can carry a `signature` too, when a provider attaches one
 to a text part, and a signed block may have empty text. Treat both like
 a thinking block's signature: send them back unchanged.
-`OpenAIProvider` drops the signatures, and an empty signed text block
-with them.
+`OpenAIProvider` drops the signatures and sends only the text. An empty
+signed text block has no text left, so it leaves that block out.
 
-On the typed LLM events, `input_messages` carries thinking and
+On the typed LLM events, `input_messages` carries text, thinking and
 redacted-thinking blocks as they are, signatures and redacted data
 included. The tokens are opaque and can be large; the observers'
 payload settings apply to them as to any message content.

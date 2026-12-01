@@ -39,7 +39,12 @@ _SCHEMA: dict[str, Any] = {
 _USAGE = Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1)
 
 
-def _provider(bodies: list[dict[str, Any]], finish_reason: str, content: str | None) -> OpenAIProvider:
+def _provider(
+    bodies: list[dict[str, Any]],
+    finish_reason: str,
+    content: Any,
+    **message_fields: Any,
+) -> OpenAIProvider:
     def handler(req: httpx.Request) -> httpx.Response:
         bodies.append(json.loads(req.content))
         return httpx.Response(
@@ -50,7 +55,7 @@ def _provider(bodies: list[dict[str, Any]], finish_reason: str, content: str | N
                 "choices": [
                     {
                         "index": 0,
-                        "message": {"role": "assistant", "content": content},
+                        "message": {"role": "assistant", "content": content, **message_fields},
                         "finish_reason": finish_reason,
                     }
                 ],
@@ -82,6 +87,25 @@ async def test_an_empty_stop_response_is_invalid(content: str | None) -> None:
     provider = _provider([], "stop", content)
     try:
         with pytest.raises(ProviderInvalidResponse, match="no content and no tool calls"):
+            await provider.complete([UserMessage(content="hi")])
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize(
+    ("content", "message_fields"),
+    [
+        pytest.param([], {}, id="content-list"),
+        pytest.param(123, {}, id="content-number"),
+        pytest.param(None, {"tool_calls": False}, id="tool-calls-false"),
+    ],
+)
+async def test_a_malformed_message_cut_short_is_invalid(content: Any, message_fields: dict[str, Any]) -> None:
+    # Without the type checks these normalize to an empty message, which a
+    # cut-short finish reason would accept as "".
+    provider = _provider([], "length", content, **message_fields)
+    try:
+        with pytest.raises(ProviderInvalidResponse, match="neither"):
             await provider.complete([UserMessage(content="hi")])
     finally:
         await provider.aclose()

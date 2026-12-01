@@ -164,6 +164,25 @@ def test_input_messages_carry_the_blocks_with_their_tokens() -> None:
     }
 
 
+def test_input_messages_carry_a_text_blocks_signature() -> None:
+    signed = TextBlock(text="Ready.", signature="sig-text")
+    empty_signed = TextBlock(text="", signature="sig-empty")
+    assistant, user = serialize_messages(
+        [
+            AssistantMessage(content=[empty_signed, signed]),
+            UserMessage(content=[signed, TextBlock(text="Go.")]),
+        ]
+    )
+    assert assistant["content"] == [
+        {"type": "text", "text": "", "signature": "sig-empty"},
+        {"type": "text", "text": "Ready.", "signature": "sig-text"},
+    ]
+    assert user["content"] == [
+        {"type": "text", "text": "Ready.", "signature": "sig-text"},
+        {"type": "text", "text": "Go."},
+    ]
+
+
 @pytest.mark.parametrize(
     ("content", "expected"),
     [

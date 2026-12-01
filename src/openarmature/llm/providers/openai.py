@@ -863,9 +863,14 @@ def _wire_to_assistant_message(wire: dict[str, Any], *, lenient_args: bool) -> A
     what they can; repair is a caller concern.
     """
     # Spec llm-provider §3: validation under finish_reason "error".
-    content_raw = wire.get("content") or ""
-    content: str = content_raw if isinstance(content_raw, str) else ""
-    raw_tool_calls = cast("list[Any]", wire.get("tool_calls") or [])
+    content_raw = wire.get("content")
+    if content_raw is not None and not isinstance(content_raw, str):
+        raise ProviderInvalidResponse("message.content is neither a string nor null")
+    content: str = content_raw or ""
+    tool_calls_raw = wire.get("tool_calls")
+    if tool_calls_raw is not None and not isinstance(tool_calls_raw, list):
+        raise ProviderInvalidResponse("message.tool_calls is neither a list nor null")
+    raw_tool_calls = cast("list[Any]", tool_calls_raw or [])
     parsed_tool_calls: list[ToolCall] = []
     for raw in raw_tool_calls:
         if not isinstance(raw, dict):
