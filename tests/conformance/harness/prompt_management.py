@@ -134,9 +134,6 @@ class FixtureExpectedPerCall(_StrictModel):
     prompt: FixtureExpectedPrompt | None = None
     prompt_result: FixtureExpectedPromptResult | None = None
     raises: FixtureExpectedRaises | None = None
-    # Fixture 008's extra: assert how many times the secondary
-    # backend's fetch was called. Lives alongside ``raises``.
-    secondary_backend_call_count: int | None = None
     # Fixture 009's extra: assert per-backend call counts (named
     # backends → expected call count) after a fetch that exhausts
     # all of them.
@@ -185,8 +182,6 @@ class FixtureExpectedPromptGroup(_PermissiveModel):
 
     of: str
     group_name: str
-    member_count: int
-    member_order_preserved: bool | None = None
     member_names: list[str] | None = None
 
 

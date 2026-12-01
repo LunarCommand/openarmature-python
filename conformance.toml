@@ -32,7 +32,7 @@
 
 [manifest]
 implementation = "openarmature-python"
-spec_pin = "v0.119.1"
+spec_pin = "v0.121.0"
 
 # Adapter-level conformance capabilities (conformance-adapter §5.5, proposal
 # 0116). A fixture case may carry `requires_capability`, which selects the arm of
@@ -54,6 +54,19 @@ spec_pin = "v0.119.1"
 # implementation takes 0116's raise arm on a detected shared provider rather
 # than the portable suppress floor.
 langfuse_bound_provider_detection = true
+
+# OpenAIProvider sends `strict: true` for a schema that meets OpenAI's
+# strict-mode constraints.
+llm_strict_native_schema = true
+
+# OpenAIProvider falls back to prompt augmentation when the provider's
+# capability metadata says the server lacks `response_format`
+# (`force_prompt_augmentation_fallback`).
+llm_prompt_augmentation_fallback = true
+
+# The Langfuse observer sets a generation's level to WARNING when a token
+# budget is exceeded.
+langfuse_token_budget_warning_level = true
 
 # External dependencies this implementation requires, and the private upstream
 # surface it reaches into.
@@ -1207,3 +1220,14 @@ note = "Conformance coverage only, no normative spec change: fixture 160 gains a
 status = "partial"
 since = "0.18.0"
 note = "Structured-output failure reports, partly implemented. Done: a structured_output_invalid error_message describes every violation, each located by a URI-fragment JSON Pointer with the constraint that failed and the expected type for a type violation; the violations jsonschema reports at the enclosing object or array (missing required and dependentRequired properties, properties that additionalProperties: false excludes or whose name propertyNames rejects, disallowed array elements) are moved to their own location in every draft, and an anyOf or oneOf no member satisfies reports only the members whose own type admits the content. A response_schema that declares no $schema is read as JSON Schema draft 2020-12. An OpenAI refusal maps to finish_reason content_filter, with its text as the message's content. LlmCompletionEvent and LlmFailedEvent carry structured_output_path and the LLM span carries openarmature.llm.structured_output.path; each attempt's span and the call's typed event describe the request that attempt sent, with any per-attempt override merged and the reask turns and the fallback's schema directive included, and a request rejected before sending is described with a null path: the caller's own when nothing was sent, and on a retry the request it was building. A request whose connection never opened also reports a null path. A native-path attempt that finishes on stop, with no stop sequence, and returns content that is not a JSON object logs the openarmature.structured_output.schema_not_honored WARNING, once per attempt and whether or not an observer is attached, with its four attributes. Missing: unevaluatedProperties and unevaluatedItems located per property or element when either holds a schema, in draft 2019-09, or in a schema with a nested $id or a $dynamicRef (each is reported once at the object or array). Fixtures 082 and 083 run, 083 without its two streamed cases; 161 is deferred: our runner lacks the harness support it needs, log-record assertions among them, so unit tests cover the diagnostic, the path and the request descriptions meanwhile. The streamed half of the refusal mapping waits for streaming (proposal 0062)."
+
+# ---- v0.18.0 spec-pin bump v0.119.1 -> v0.121.0 (proposals 0127, 0128).
+
+[proposals."0127"]
+status = "partial"
+since = "0.18.0"
+note = "Assertion matching rules, partly implemented in the conformance harness. Done: the category rule for a raised error, read through the library's cause-chain classification, in the graph-engine, pipeline-utilities and checkpoint first-run error checks; an observer event's error written as {category}; <any-string>; expected_wire_request_includes and expected_wire_request_absent_keys, with the mapping form asserting one request; the <key>_absent_keys and absent_keys forms on wire bodies, observer event list entries, LLM spans, Langfuse traces and observations, and prompt-management captures; a collect-mode errors entry written {} matching any entry; llm_spans; capability gates on the llm-provider runner, with llm_strict_native_schema, llm_prompt_augmentation_fallback and langfuse_token_budget_warning_level declared; and the renamed and removed directives the fixture changes list, including on_caught: record with on_caught_calls, raised_by_mock, flaky_per_index's category, raises with error_category and first_run_expected. Missing: some error checks still use another category rule (an observer event's error_category and the node-completed error check read the error's direct cause; the checkpoint resume check, the state-migration checks and the graph-engine 020 driver read the raised error's own category; the pipeline-utilities message check reads the direct cause's message); pipeline-utilities 006's expected_observer_event and its absent keys are not read, graph-engine 020's observer_events and raised_from are not compared, and other keys a running fixture declares but no runner reads are listed in KNOWN_UNREAD_NESTED in tests/conformance/harness/vocabulary.py; a boolean is not kept from matching a number; a repeated binding token is not checked for equality in every runner (the Langfuse runner treats tokens as shape-only); observation children, which the rules leave unordered, are compared in order by the Langfuse runner and paired greedily by the observability runner, rather than through a search for a one-to-one pairing; a written null does not assert absence everywhere the Langfuse runner reads a string field; and wire bodies are parsed without detecting a repeated member name."
+
+[proposals."0128"]
+status = "not-yet"
+note = "Anthropic and Gemini streaming, with the empty-content and strip rules that came with it. Not yet: the OpenAI-side rules (an empty signed thinking text, the 3.1.7 strip that rejects a message left empty and drops an empty block with a foreign signature, empty content for content_filter, length and error, and no reask on an empty output_content) are next; the Anthropic and Gemini mappings wait on 0037 and 0038, and the streamed halves on 0062. Fixtures 084 to 107 are deferred."

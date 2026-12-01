@@ -73,11 +73,13 @@ RECOGNIZED_DIRECTIVES: frozenset[str] = frozenset(
         "runtime_state_subclass",
         "every_save_assertions",
         "clock_stub",
-        # Wire-level assertions (llm-provider and retrieval-provider).
+        # Wire-level assertions (llm-provider and retrieval-provider). A
+        # single-case fixture writes `expected_wire_request` at the root.
         "expected_wire_headers",
+        "expected_wire_request",
         "expected_wire_request_absent_keys",
-        "expected_wire_request_checks",
         "expected_wire_request_count",
+        "expected_wire_request_includes",
         "expected_wire_url",
         # Expected-outcome forms not modelled on `CaseSpec`.
         "expected_compile_warning",
@@ -222,10 +224,11 @@ NESTED_EXTRAS: dict[str, frozenset[str]] = {
             "migrations_run",
             "successful_attempt_index_during_resume",
             # llm-provider.
-            "caller_messages_unmodified",
             "llm_spans",
             "no_token_events_emitted",
-            "provider_call_count",
+            # Streamed calls (proposals 0062 and 0128); every fixture that
+            # declares it is deferred until streaming lands.
+            "token_events",
             "wire_requests",
             # observability.
             "augment_rejects_at_call_site",
@@ -234,8 +237,7 @@ NESTED_EXTRAS: dict[str, frozenset[str]] = {
             "first_trace_unchanged",
             "invocation_id",
             "invoke_rejects_at_api_boundary",
-            "llm_span_attributes",
-            "llm_span_attributes_absent",
+            "langfuse_trace_absent_keys",
             "log_records_absent",
             "no_langfuse_observations_emitted",
             "no_spans_emitted",
@@ -260,7 +262,8 @@ NESTED_EXTRAS: dict[str, frozenset[str]] = {
         {
             "config",
             "expected_wire_request",
-            "expected_wire_request_checks",
+            "expected_wire_request_count",
+            "expected_wire_request_includes",
             "response_schema",
             "retry_middleware",
         }
@@ -309,7 +312,7 @@ OPEN_MAPPINGS: dict[str, str] = {
     "expected_backend_state": "keyed by backend name",
     "expected_wire_headers": "HTTP header names",
     "expected_wire_request": "wire request body fields",
-    "expected_wire_request_checks": "`<wire field>_absent` checks, read by pattern",
+    "expected_wire_request_includes": "wire request body fields, matched by the keys it names",
     "initial_state": "state field names, which the case's state schema declares",
     "render_variables": "template variable names",
     "requires_capability": "capability names; the gate rejects one conformance.toml does not declare",
@@ -348,10 +351,10 @@ CASE_MAPPINGS: dict[str, MappingVocabulary] = {
     "expected_error": MappingVocabulary(
         extras=frozenset(
             {
+                "carries",
                 "category",
-                "execution_order",
+                "cause_message",
                 "fan_out_category",
-                "flaky_call_count",
                 "message",
                 "raised_from",
                 "recoverable_state",
@@ -362,7 +365,7 @@ CASE_MAPPINGS: dict[str, MappingVocabulary] = {
     "expected_message_equal": MappingVocabulary(extras=frozenset({"between", "message_indices"})),
     "expected_shared_prefix": MappingVocabulary(extras=frozenset({"between", "message_index", "prefix"})),
     "expected_wire_bytes_identical": MappingVocabulary(extras=frozenset({"calls"})),
-    "first_run_expected": MappingVocabulary(extras=frozenset({"langfuse_trace"})),
+    "first_run_expected": MappingVocabulary(extras=frozenset({"flaky_call_count", "langfuse_trace"})),
     "first_run_expected_error": MappingVocabulary(extras=frozenset({"category", "raised_from"})),
     "graph": MappingVocabulary(
         ("tests.conformance.harness.fixtures.SubgraphDefinition",),
@@ -496,7 +499,6 @@ NODE_OPEN_MAPPINGS: dict[str, str] = {
     "nodes.*.flaky_resume_aware.on_success": "state field names",
     "nodes.*.middleware[].degraded_update": "state field names",
     "nodes.*.per_attempt_behavior[].augment_metadata": "metadata keys the attempt chooses",
-    "nodes.*.subgraph_call.outputs": "state field names, mapped from subgraph to parent",
     "nodes.*.calls_llm.tools[].parameters": "a JSON Schema for the tool's arguments",
     "nodes.*.calls_llm.tools[].function.parameters": "a JSON Schema for the tool's arguments",
     "nodes.*.calls_tool.mock_tool.returns": "the tool's return value",
@@ -567,12 +569,10 @@ NODE_MAPPINGS: dict[str, MappingVocabulary] = {
             {"attempt", "augment_metadata", "capture_invocation_metadata_into", "raises", "succeeds"}
         )
     ),
-    "nodes.*.raises": MappingVocabulary(extras=frozenset({"exception_kind", "message"})),
     "nodes.*.renders_prompt_group": MappingVocabulary(
         extras=frozenset({"active_prompt", "group_name", "members"})
     ),
     "nodes.*.retry_middleware": MappingVocabulary(extras=frozenset({"classifier", "max_attempts"})),
-    "nodes.*.subgraph_call": MappingVocabulary(extras=frozenset({"outputs", "subgraph"})),
     "nodes.*.then_drop_for_current_invocation": MappingVocabulary(extras=frozenset({"observer_name"})),
     "nodes.*.calls_llm.messages[]": MappingVocabulary(
         extras=frozenset({"content", "content_repeat", "role", "tool_call_id"})
@@ -606,14 +606,8 @@ NODE_MAPPINGS: dict[str, MappingVocabulary] = {
     "nodes.*.calls_tool.mock_tool.raises": MappingVocabulary(extras=frozenset({"error_type", "message"})),
     "nodes.*.fan_out.concurrency": MappingVocabulary(extras=frozenset({"callable", "field"})),
     "nodes.*.fan_out.count": MappingVocabulary(extras=frozenset({"callable", "chunk_size", "field"})),
-    # `retry` is 053's entry, `{retry: {max_attempts: 3}}`, where every other
-    # fixture writes `{type: retry, ...}`. The runner does not apply it; see the
-    # unread ledger.
-    "nodes.*.fan_out.instance_middleware[]": MappingVocabulary(
-        _MIDDLEWARE_MODELS, frozenset({"catch", "retry"})
-    ),
+    "nodes.*.fan_out.instance_middleware[]": MappingVocabulary(_MIDDLEWARE_MODELS, frozenset({"catch"})),
     "nodes.*.fan_out.instance_middleware[].backoff": _BACKOFF,
-    "nodes.*.fan_out.instance_middleware[].retry": MappingVocabulary(extras=frozenset({"max_attempts"})),
     "nodes.*.flaky.failure_sequence[]": MappingVocabulary(
         ("tests.conformance.harness.directives.FailureSpec",), frozenset({"cause"})
     ),
@@ -672,8 +666,10 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
     ("call", "stream"): ("083-openai-refusal-finish-reason",),
     # pipeline-utilities: the fixture expects the recovered node's event to carry
     # post_state, which graph-engine section 6 dispatch timing and fixture 061 do
-    # not allow. Awaiting a spec ruling.
+    # not allow. Awaiting a spec ruling, and the absent-keys list beside it waits
+    # with it.
     ("expected", "expected_observer_event"): ("006-middleware-error-recovery",),
+    ("expected", "expected_observer_event_absent_keys"): ("006-middleware-error-recovery",),
     # llm-provider: the runners assert each case's concrete directives and none
     # of its section 5.9 predicates, so a case is covered by its concrete
     # directives alone until a per-predicate pass reads them.
@@ -703,7 +699,6 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
     ),
     # observability: the detached-trace drivers check their trees by hand rather
     # than reading these keys, so a changed fixture value would go unnoticed.
-    ("expected", "parent_trace"): ("008-otel-detached-trace-mode",),
     ("expected", "traces"): (
         "008-otel-detached-trace-mode",
         "058-implementation-attribution-otel",
@@ -722,23 +717,9 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
     # and that case waits for the sessions capability (proposal 0020).
     ("invocations[]", "initial_state"): ("084-langfuse-session-user-promotion",),
     ("invocations[]", "session_id"): ("084-langfuse-session-user-promotion",),
-    # pipeline-utilities: 013's run stops at its expected_error, so the timing
-    # record this category feeds is never asserted, and the node raises without
-    # a category.
-    ("nodes.*", "error_category"): ("013-timing-middleware-failure-path",),
     # observability: 010's driver logs every message at INFO and reads only the
     # message.
     ("nodes.*.emits_log", "level"): ("010-otel-log-correlation",),
-    # pipeline-utilities: the checkpoint runner drives 053 through a
-    # flaky_per_index seam and does not apply its instance middleware, whose
-    # `{retry: {...}}` shape no other fixture uses. Awaiting a spec ruling on the
-    # shape.
-    ("nodes.*.fan_out.instance_middleware[]", "retry"): (
-        "053-checkpoint-fan-out-instance-middleware-retry-resume",
-    ),
-    ("nodes.*.fan_out.instance_middleware[].retry", "max_attempts"): (
-        "053-checkpoint-fan-out-instance-middleware-retry-resume",
-    ),
     # pipeline-utilities: the flaky node body raises each entry's category, the
     # default classifier decides whether that is transient, and nothing checks
     # the outcome against this flag.

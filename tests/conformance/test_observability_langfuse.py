@@ -53,7 +53,7 @@ from openarmature.prompts import (
 from openarmature.prompts.context import with_active_prompt
 from tests.conformance.test_observability import _observer_kwargs_for_case
 
-from .adapter import build_graph, build_state_cls
+from .adapter import build_graph, build_state_cls, raised_error_category
 from .harness import read_trace
 from .harness.capabilities import (
     assert_case_asserts_something,
@@ -76,6 +76,7 @@ from .harness.langfuse_real_client import (
     prime_credential_on,
 )
 from .harness.subgraph_placement import resolve_subgraphs
+from .harness.wire import match_by_named_keys
 from .test_observability import _reset_otel_global_tracer_provider
 
 CONFORMANCE_DIR = (
@@ -1066,7 +1067,7 @@ def _build_039_case3(
     provider: OpenAIProvider | None,
     prompt_manager: PromptManager | None,
 ) -> tuple[Any, Any]:
-    # Case 3: the entry node's `subgraph_call` descends into a serial subgraph
+    # Case 3: the entry node is a subgraph node that descends into a serial subgraph
     # whose entry node fans out per product; each instance augments metadata from
     # its item. The wrapper span must carry the augmentation (last-writer) per
     # 0045's lineage-aware rule, the fan-out NODE must not.
@@ -1076,11 +1077,11 @@ def _build_039_case3(
     # aggregation on the generic 029 path).
     assert provider is not None, "039 cases declare mock_llm, so the provider must be set"
     wrap_name = cast("str", case["entry"])
-    call = cast("dict[str, Any]", case["nodes"][wrap_name]["subgraph_call"])
+    call = cast("dict[str, Any]", case["nodes"][wrap_name])
     subgraphs = cast("dict[str, Any]", case["subgraphs"])
     wrapped_name = cast("str", call["subgraph"])
     assert wrapped_name in subgraphs, (
-        f"subgraph_call names {wrapped_name!r}; the case declares {sorted(subgraphs)}"
+        f"node {wrap_name!r} names subgraph {wrapped_name!r}; the case declares {sorted(subgraphs)}"
     )
     wrapped_spec = cast("dict[str, Any]", subgraphs[wrapped_name])
     fan_out_name = cast("str", wrapped_spec["entry"])
@@ -1098,12 +1099,9 @@ def _build_039_case3(
         prompt_manager=prompt_manager,
         render_variables={},
     )
-    # The fixture under-declares this topology. Its call has no `inputs`, and
-    # graph-engine §2 projects nothing in by default, so the fan-out would see
-    # no items; neither state declares the items field either. The builder
-    # projects and declares it under its own name, pending a spec ruling. It
-    # also types `picks` and `result` as plain lists, since the declared
-    # `list<dict>` and `dict` cannot hold the strings the instances collect.
+    # The builder declares the items field and the fan-out's item slot itself.
+    # It types `picks` and `result` as plain lists, since the instances collect
+    # strings.
     wrap_state_cls = build_state_cls(
         "Wrapped039C3",
         {
@@ -1121,6 +1119,8 @@ def _build_039_case3(
         item_field="oa_fan_out_item",
         collect_field="picked",
         target_field="picks",
+        # The fixture serializes the instances so beta is the last writer.
+        concurrency=int(fan_out.get("concurrency", 10)),
         instance_middleware=[
             _make_augment_instance_middleware(
                 cast("dict[str, str]", fan_out["augment_metadata_from_field"]), "oa_fan_out_item"
@@ -1465,6 +1465,9 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
         assert len(client.traces) == 1, f"expected exactly one Trace, got {len(client.traces)}"
         trace = next(iter(client.traces.values()))
         _assert_trace(trace, expected_trace, expected_invariants=expected_invariants)
+        _assert_fields_absent(
+            "langfuse_trace", trace, cast("list[str]", expected.get("langfuse_trace_absent_keys") or [])
+        )
 
 
 async def _run_resume_case(
@@ -1513,8 +1516,9 @@ async def _run_resume_case(
     try:
         await graph.invoke(initial_state_factory(), **invoke_kwargs)
     except RuntimeGraphError as exc:
-        assert exc.category == expected_category, (
-            f"first run error category: expected {expected_category!r}, got {exc.category!r}"
+        actual_category = raised_error_category(exc)
+        assert actual_category == expected_category, (
+            f"first run error category: expected {expected_category!r}, got {actual_category!r}"
         )
         if expected_raised_from is not None:
             actual_raised_from = (
@@ -2776,6 +2780,7 @@ _EXPECTED_DIRECTIVES = frozenset(
         "detached_trace_count",
         "invariants",
         "langfuse_trace",
+        "langfuse_trace_absent_keys",
         "langfuse_traces",
     }
 )
@@ -2887,12 +2892,49 @@ _OBSERVATION_DIRECTIVES = frozenset(
         "name",
         "output",
         "prompt_entity_link",
-        "prompt_entity_link_absent",
         "statusMessage",
         "type",
         "usage",
+        "usage_absent_keys",
+        "absent_keys",
     }
 )
+
+# A Langfuse trace's or observation's own top-level fields, by the name a
+# fixture writes, to the in-memory record's attribute.
+_LANGFUSE_FIELD_ATTRS: dict[str, str] = {
+    "input": "input",
+    "output": "output",
+    "statusMessage": "status_message",
+    "userId": "user_id",
+    "sessionId": "session_id",
+    "model": "model",
+    "prompt_entity_link": "prompt_entity_link",
+    "usage": "usage",
+}
+
+
+def _assert_fields_absent(label: str, record: Any, names: list[str]) -> None:
+    """Assert each named top-level field of a Langfuse trace or observation is unset."""
+    # conformance-adapter §8.4 (proposal 0127 §1.4 / §1.5): an unset field and
+    # one recorded as null are the same state, so either counts as absent.
+    for name in names:
+        assert name in _LANGFUSE_FIELD_ATTRS, (
+            f"{label}: absent_keys names {name!r}, which this harness does not map"
+        )
+        value = getattr(record, _LANGFUSE_FIELD_ATTRS[name])
+        assert value is None, f"{label}: {name} MUST be absent; found {value!r}"
+
+
+def _usage_map(usage: Any) -> dict[str, Any]:
+    """The ``usage`` map a generation's usage record renders: its reported
+    counters, and ``{}`` without a record."""
+    # observability §8.4.3: the generation's usage omits a counter that is not
+    # reported.
+    if usage is None:
+        return {}
+    figures = {"input": usage.input, "output": usage.output, "total": usage.total}
+    return {key: value for key, value in figures.items() if value is not None}
 
 
 def _assert_observation(
@@ -2918,10 +2960,17 @@ def _assert_observation(
         )
     if "statusMessage" in expected:
         # §8.4.2 error-category mapping: statusMessage = the §7 error category.
-        assert actual.status_message == expected["statusMessage"], (
-            f"observation {actual.name!r} statusMessage: "
-            f"expected {expected['statusMessage']!r}, got {actual.status_message!r}"
-        )
+        want_status = expected["statusMessage"]
+        if want_status == "<any-string>":
+            assert isinstance(actual.status_message, str) and actual.status_message, (
+                f"observation {actual.name!r} statusMessage: expected a non-empty string, "
+                f"got {actual.status_message!r}"
+            )
+        else:
+            assert actual.status_message == want_status, (
+                f"observation {actual.name!r} statusMessage: "
+                f"expected {want_status!r}, got {actual.status_message!r}"
+            )
     if "model" in expected:
         assert actual.model == expected["model"], (
             f"observation {actual.name!r} model: expected {expected['model']!r}, got {actual.model!r}"
@@ -2933,32 +2982,30 @@ def _assert_observation(
                 f"observation {actual.name!r} modelParameters.{key}: "
                 f"expected {value!r}, got {actual.model_parameters.get(key)!r}"
             )
-    if "usage" in expected:
-        expected_usage = cast("dict[str, Any]", expected["usage"])
-        assert actual.usage is not None, f"observation {actual.name!r} usage absent"
-        for key, value in expected_usage.items():
-            actual_value = getattr(actual.usage, key, None)
-            assert actual_value == value, (
-                f"observation {actual.name!r} usage.{key}: expected {value!r}, got {actual_value!r}"
-            )
+    # conformance-adapter §8.4 (proposal 0127 §1.3 / §1.4): `usage` matches by
+    # the keys it names, and `usage_absent_keys` names keys it must lack.
+    usage_map = _usage_map(actual.usage)
+    for key, value in cast("dict[str, Any]", expected.get("usage") or {}).items():
+        assert key in usage_map, f"observation {actual.name!r} usage lacks {key!r}: {usage_map!r}"
+        assert usage_map[key] == value, (
+            f"observation {actual.name!r} usage.{key}: expected {value!r}, got {usage_map[key]!r}"
+        )
+    for key in cast("list[str]", expected.get("usage_absent_keys") or []):
+        assert key not in usage_map, f"observation {actual.name!r} usage carries {key!r}: {usage_map!r}"
+    _assert_fields_absent(
+        f"observation {actual.name!r}", actual, cast("list[str]", expected.get("absent_keys") or [])
+    )
     if "input_parses_as_messages" in expected:
         expected_messages = cast("list[dict[str, Any]]", expected["input_parses_as_messages"])
         # input is the native message-list shape OR a JSON string of it;
         # either way, parse-to-shape MUST succeed and match.
-        parsed = _parse_messages(actual.input)
-        # The actual messages are produced by the LLM provider's
-        # serialize_messages, which carries the full §3 shape
-        # (including ``content`` as either str or block list). Loose
-        # subset compare on role+content for fixture parity.
-        for expected_msg, parsed_msg in zip(expected_messages, parsed, strict=False):
-            assert parsed_msg.get("role") == expected_msg["role"], (
-                f"observation {actual.name!r} input message role mismatch: "
-                f"expected {expected_msg['role']!r}, got {parsed_msg.get('role')!r}"
-            )
-            assert parsed_msg.get("content") == expected_msg["content"], (
-                f"observation {actual.name!r} input message content mismatch: "
-                f"expected {expected_msg['content']!r}, got {parsed_msg.get('content')!r}"
-            )
+        # conformance-adapter §8.4: each message matches by the keys the fixture
+        # names, and the list is complete and in order.
+        match_by_named_keys(
+            _parse_messages(actual.input),
+            expected_messages,
+            label=f"observation {actual.name!r} input messages",
+        )
     if expected.get("input_is_raw_string_with_marker") is True:
         assert isinstance(actual.input, str), (
             f"observation {actual.name!r} input expected raw string, got {type(actual.input).__name__}"
@@ -2983,11 +3030,6 @@ def _assert_observation(
         assert actual.prompt_entity_link == expected["prompt_entity_link"], (
             f"observation {actual.name!r} prompt_entity_link: "
             f"expected {expected['prompt_entity_link']!r}, got {actual.prompt_entity_link!r}"
-        )
-    if expected.get("prompt_entity_link_absent") is True:
-        assert actual.prompt_entity_link is None, (
-            f"observation {actual.name!r} prompt_entity_link expected absent, "
-            f"got {actual.prompt_entity_link!r}"
         )
     expected_metadata = cast("dict[str, Any]", expected.get("metadata") or {})
     _assert_metadata_subset(f"observation[{actual.name}].metadata", actual.metadata, expected_metadata)

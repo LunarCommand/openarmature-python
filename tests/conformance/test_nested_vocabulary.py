@@ -96,8 +96,10 @@ def _declared() -> list[Declared]:
     out: list[Declared] = []
     for capability, fixture, doc in case_level._fixture_docs():  # noqa: SLF001
         # prompt-management keys its top-level `expected` by capture name as
-        # well as by assertion, and a capture name is data, not vocabulary.
-        data_keys: set[str] = _captures(doc) if capability == "prompt-management" else set()
+        # well as by assertion, and a capture name is data, not vocabulary. So is
+        # the `<capture>_absent_keys` beside it (conformance-adapter §8.4).
+        captures: set[str] = _captures(doc) if capability == "prompt-management" else set()
+        data_keys = captures | {f"{name}_absent_keys" for name in captures}
         for position, where, block in blocks(doc):
             for key in block:
                 if position == "expected" and key in data_keys:
@@ -347,7 +349,7 @@ _SHAPE_FLOORS: dict[str, int] = {
     "expected at case or root": 330,
     "expected under resume": 20,
     "expected per invocation": 3,
-    "expected per call": 60,
+    "expected per call": 55,
     "resume": 25,
     "calls[]": 75,
     "nodes": 325,

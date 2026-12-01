@@ -51,6 +51,7 @@ from openarmature.checkpoint import (
     CheckpointNotFound,
     CheckpointRecord,
     CheckpointRecordInvalid,
+    CheckpointSaveFailed,
     EnclosingFanOutInstance,
     FanOutInstanceProgress,
     FanOutInternalSaveBatching,
@@ -60,12 +61,23 @@ from openarmature.checkpoint import (
 )
 from openarmature.graph import (
     FailureIsolationMiddleware,
+    Middleware,
+    RetryConfig,
+    RetryMiddleware,
     RuntimeGraphError,
     State,
+    deterministic_backoff,
 )
 from openarmature.llm import TRANSIENT_CATEGORIES
 
-from .adapter import ObserverFixture, build_graph, make_observer_fn, raised_from_node
+from .adapter import (
+    ObserverFixture,
+    build_graph,
+    make_observer_fn,
+    raised_error_category,
+    raised_from_node,
+    state_value_matches,
+)
 from .harness import read_trace
 from .harness.subgraph_placement import resolve_subgraphs
 
@@ -397,20 +409,21 @@ def _find_crash_injection(spec: Mapping[str, Any]) -> tuple[int | None, str | No
     return None, None, None
 
 
-def _translate_fi_instance_middleware(
+def _translate_instance_middleware(
     spec: Mapping[str, Any],
-) -> dict[str, list[FailureIsolationMiddleware]]:
-    """Translate each fan-out node's ``instance_middleware: [failure_isolation]``
-    entries into FailureIsolationMiddleware instances keyed by node name, for
-    build_graph's ``fan_out_instance_middleware``.
+) -> dict[str, list[Middleware]]:
+    """Translate each fan-out node's ``instance_middleware`` entries into
+    middleware keyed by node name, for build_graph's
+    ``fan_out_instance_middleware``.
 
-    Supports only the static ``degraded_update`` mapping form, and raises
-    ``ValueError`` for an entry that omits it or gives another form.
+    Supports ``retry`` with a deterministic backoff and ``failure_isolation``
+    with the static ``degraded_update`` mapping form, and raises
+    ``ValueError`` for anything else.
     """
-    # The static form is the only one the checkpoint fixtures use (fixture 069
-    # case 3, degrade survives resume). test_pipeline_utilities.py owns the
-    # callable forms and drives the plain FI-degrade cases.
-    out: dict[str, list[FailureIsolationMiddleware]] = {}
+    # Those are the forms the checkpoint fixtures use: 053's instance retry and
+    # 069 case 3's degrade that survives resume. test_pipeline_utilities.py owns
+    # the callable forms and drives the plain FI-degrade cases.
+    out: dict[str, list[Middleware]] = {}
     nodes = cast("dict[str, dict[str, Any]]", spec.get("nodes") or {})
     for node_name, node_spec in nodes.items():
         fan_out = node_spec.get("fan_out")
@@ -420,13 +433,25 @@ def _translate_fi_instance_middleware(
             "list[dict[str, Any]]",
             cast("Mapping[str, Any]", fan_out).get("instance_middleware") or [],
         )
-        mws: list[FailureIsolationMiddleware] = []
+        mws: list[Middleware] = []
         for entry in entries:
-            # Only failure_isolation is translated here. Other instance
-            # middleware, such as fixture 053's retry, stays unwired: those
-            # fixtures drive their behavior through flaky_per_index seams.
-            if entry.get("type") != "failure_isolation":
+            if entry.get("type") == "retry":
+                backoff = cast("Mapping[str, Any]", entry.get("backoff") or {"type": "deterministic"})
+                if backoff.get("type") != "deterministic":
+                    raise ValueError(
+                        f"fan-out node {node_name!r}: unsupported retry backoff {dict(backoff)!r}"
+                    )
+                mws.append(
+                    RetryMiddleware(
+                        RetryConfig(
+                            max_attempts=int(entry.get("max_attempts", 3)),
+                            backoff=deterministic_backoff(float(backoff.get("seconds", 0))),
+                        )
+                    )
+                )
                 continue
+            if entry.get("type") != "failure_isolation":
+                raise ValueError(f"fan-out node {node_name!r}: unsupported instance middleware {entry!r}")
             if "degraded_update" not in entry:
                 raise ValueError(
                     f"fan-out node {node_name!r}: failure_isolation instance middleware "
@@ -456,6 +481,29 @@ def _abort_after_instance_node(spec: Mapping[str, Any]) -> str | None:
         if "abort_after_instance" in (node_spec.get("fan_out") or {}):
             return node_name
     return None
+
+
+def _assert_injected_abort(error: RuntimeGraphError, abort_node: str) -> None:
+    """Fail unless ``error`` is exactly the harness's injected crash: the abort
+    node's ``node_exception`` over ``CheckpointSaveFailed`` over the sentinel."""
+    # Only this chain may skip the category rule, so a different failure from
+    # the same node cannot pass as the simulated crash.
+    chain: list[BaseException] = []
+    link: BaseException | None = error
+    while link is not None:
+        chain.append(link)
+        link = link.__cause__
+    shape = [type(x).__name__ for x in chain]
+    assert (
+        getattr(error, "category", None) == "node_exception"
+        and raised_from_node(error) == abort_node
+        and len(chain) == 3
+        and isinstance(chain[1], CheckpointSaveFailed)
+        and isinstance(chain[2], _AbortAfterInstance)
+    ), (
+        f"expected the injected crash from {abort_node!r} "
+        f"(NodeException -> CheckpointSaveFailed -> sentinel), got {shape}"
+    )
 
 
 def _assert_first_run_raised_from(expected: Mapping[str, Any], node: str | None) -> None:
@@ -736,7 +784,7 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
         trace=trace,
         flaky_per_index_attempt_recorders=flaky_per_index_recorders,
         instance_execution_recorders=instance_execution_recorders,
-        fan_out_instance_middleware=_translate_fi_instance_middleware(sanitized_spec),
+        fan_out_instance_middleware=_translate_instance_middleware(sanitized_spec),
     )
     builder = built.builder
 
@@ -820,7 +868,7 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
         )
         with pytest.raises(CheckpointNotFound) as excinfo:
             await compiled.invoke(initial_state, resume_invocation=ghost)
-        assert excinfo.value.category == declared["category"], (
+        assert raised_error_category(excinfo.value) == declared["category"], (
             f"expected category {declared['category']!r}, got {excinfo.value.category!r}"
         )
         if "transient" in declared:
@@ -921,10 +969,23 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
             pass
         elif first_run_expected_error is None:
             raise
+        elif capturing._aborted and (abort_node := _abort_after_instance_node(spec)) is not None:  # noqa: SLF001
+            # The sentinel fired inside a save, so the engine wrapped it as
+            # checkpoint_save_failed under the node carrier. That link is where
+            # the harness injects the crash, not part of the crash the directive
+            # simulates, so the category rule does not apply to it.
+            expected_category = first_run_expected_error["category"]
+            assert expected_category == "node_exception", (
+                f"abort_after_instance simulates node_exception; fixture asserts {expected_category!r}"
+            )
+            _assert_injected_abort(e, abort_node)
+            _assert_first_run_raised_from(first_run_expected_error, raised_from_node(e))
         else:
             expected_category = first_run_expected_error["category"]
-            assert e.category == expected_category, (
-                f"first-run error category mismatch: actual={e.category!r}, expected={expected_category!r}"
+            actual_category = raised_error_category(e)
+            assert actual_category == expected_category, (
+                f"first-run error category mismatch: actual={actual_category!r}, "
+                f"expected={expected_category!r}"
             )
             _assert_first_run_raised_from(first_run_expected_error, raised_from_node(e))
     first_run_ended = time.time()
@@ -939,7 +1000,23 @@ async def _run_one_case(spec: Mapping[str, Any], *, top_level: Mapping[str, Any]
     # proposal-0009 resume-side assertions). Snapshot before the
     # resume run clears the recorder.
     first_run_attempts = _snapshot_attempt_recorders(flaky_per_index_recorders)
-    _ = first_run_attempts  # reserved for cross-run assertions; not used directly yet
+    # `first_run_expected` reads the first run's call (conformance-adapter
+    # §8.4). `flaky_call_count` is the pipeline-utilities note's count of
+    # flaky node body runs, every instance and attempt included, and names no
+    # node, so it needs exactly one flaky node.
+    first_run_expected = cast("Mapping[str, Any]", spec.get("first_run_expected") or {})
+    if "flaky_call_count" in first_run_expected:
+        assert len(first_run_attempts) == 1, (
+            f"flaky_call_count needs exactly one flaky node; saw {sorted(first_run_attempts)}"
+        )
+        (by_index,) = first_run_attempts.values()
+        calls = sum(len(attempts) for attempts in by_index.values())
+        assert calls == first_run_expected["flaky_call_count"], (
+            f"first run: the flaky node ran {calls} time(s), "
+            f"expected {first_run_expected['flaky_call_count']}"
+        )
+    unread = set(first_run_expected) - {"flaky_call_count"}
+    assert not unread, f"first_run_expected keys this runner does not read: {sorted(unread)}"
 
     # ----- Saved record assertions -----
     # Source the assertion against the LOADED record, not the
@@ -1857,25 +1934,19 @@ def _assert_state_matches(actual: Any, expected: Mapping[str, Any]) -> None:
     else:
         raise AssertionError(f"unexpected actual state type {type(actual).__name__}")
     for k, v in expected.items():
-        # Magic-key length assertions can appear inside ``final_state``
-        # alongside literal field assertions (e.g. fixture 052 has
-        # ``errors_list_length: 1`` as a sibling of the literal
-        # ``results`` and ``items`` fields). Route the magic keys to
-        # length checks against the corresponding list field; literal
-        # keys take the standard equality path.
-        if k == "errors_list_length":
-            errors = actual_dict.get("errors")
-            assert isinstance(errors, list), f"errors_list_length: errors is not a list ({errors!r})"
-            errors_list = cast("list[Any]", errors)
-            assert len(errors_list) == v, f"errors_list_length: actual={len(errors_list)}, expected={v}"
-            continue
+        # A magic length key can appear inside ``final_state`` alongside
+        # literal field assertions (fixtures 049 and 054 write
+        # ``results_list_length``). Route it to a length check against the
+        # list field; literal keys take the standard state comparison.
         if k == "results_list_length":
             results = actual_dict.get("results")
             assert isinstance(results, list), f"results_list_length: results is not a list ({results!r})"
             results_list = cast("list[Any]", results)
             assert len(results_list) == v, f"results_list_length: actual={len(results_list)}, expected={v}"
             continue
-        assert actual_dict.get(k) == v, f"state field {k!r}: actual={actual_dict.get(k)!r}, expected={v!r}"
+        assert state_value_matches(actual_dict.get(k), v), (
+            f"state field {k!r}: actual={actual_dict.get(k)!r}, expected={v!r}"
+        )
 
 
 _FIRST_RUN_INVARIANTS = frozenset(

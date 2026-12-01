@@ -1,6 +1,6 @@
 # OpenArmature — Agent documentation
 
-*This is the agent guide bundled with the openarmature Python package, version 0.17.0 (spec v0.119.1). For the full docs site see [openarmature.ai](https://openarmature.ai). For the canonical spec text see [openarmature.org/capabilities](https://openarmature.org/capabilities/). For project-specific conventions for the code you're editing, see the host project's `AGENTS.md` or `CLAUDE.md`.*
+*This is the agent guide bundled with the openarmature Python package, version 0.17.0 (spec v0.121.0). For the full docs site see [openarmature.ai](https://openarmature.ai). For the canonical spec text see [openarmature.org/capabilities](https://openarmature.org/capabilities/). For project-specific conventions for the code you're editing, see the host project's `AGENTS.md` or `CLAUDE.md`.*
 
 ## TL;DR
 
@@ -10,7 +10,7 @@ OpenArmature is a workflow framework for LLM pipelines and tool-calling agents: 
 
 ## Capability contracts
 
-_Sourced from openarmature-spec v0.119.1. Each entry below reproduces §1 (Purpose) and §2 (Concepts) of the capability's `spec.md` verbatim — including additions from accepted proposals that this Python implementation may not yet ship. For per-proposal implementation status (implemented / partial / textual-only / not-yet), read the `conformance.toml` manifest. Where it is depends on how you got this package. Installed from PyPI: beside this file, at `importlib.resources.files('openarmature') / 'conformance.toml'`. In a source checkout: at the repository root, since it is added to the distribution at build time rather than committed under `src/`. Check it before planning against a behaviour from an accepted proposal: the spec text above includes proposals this implementation may not ship yet, and a `partial` entry says which half is missing. This release has five. For the full spec text (execution model, error semantics, determinism, observer hooks, etc.) see the linked docs site._
+_Sourced from openarmature-spec v0.121.0. Each entry below reproduces §1 (Purpose) and §2 (Concepts) of the capability's `spec.md` verbatim — including additions from accepted proposals that this Python implementation may not yet ship. For per-proposal implementation status (implemented / partial / textual-only / not-yet), read the `conformance.toml` manifest. Where it is depends on how you got this package. Installed from PyPI: beside this file, at `importlib.resources.files('openarmature') / 'conformance.toml'`. In a source checkout: at the repository root, since it is added to the distribution at build time rather than committed under `src/`. Check it before planning against a behaviour from an accepted proposal: the spec text above includes proposals this implementation may not ship yet, and a `partial` entry says which half is missing. This release has six. For the full spec text (execution model, error semantics, determinism, observer hooks, etc.) see the linked docs site._
 
 ### Capability: `graph-engine`
 
@@ -51,7 +51,7 @@ Implementations MUST provide at least the following eight canonical reducers: `l
 updates are lists of lists — e.g., fan-out target fields collecting list-emitting per-instance values),
 `merge_all` (for mapping-typed fields whose updates are lists of mappings — e.g., fan-out target fields
 collecting dict-emitting per-instance values), `bounded_append(max_len)` (factory; `append` capped at
-`max_len` entries with front-drop on overflow), `dedupe_append(key=None)` (factory; `append` skipping
+`max_len` entries with front-drop on overflow), `dedupe_append(key?)` (factory; `append` skipping
 items whose key already appears in the existing list), and `merge_by_key(key)` (factory; list-of-records
 keyed merge — entries with a key matching an existing entry replace the existing entry in place; entries
 with novel keys are appended). Users MAY register custom reducers per field.
@@ -94,7 +94,7 @@ summarized or transformed first (the canonical chat-history-with-LLM-summarizati
 `append` plus a separate compaction node or middleware — reducers are pure synchronous functions per the
 contract above and cannot perform the IO that real compaction requires.
 
-**`dedupe_append(key=None)` semantics.** A factory returning a reducer that extends a list with items from
+**`dedupe_append(key?)` semantics.** A factory returning a reducer that extends a list with items from
 the update that are not already present (by key) in the existing list. The `key` parameter is an optional
 callable mapping an item to its dedup key; if omitted, the item itself is used as the key (requires hashable
 items). Behavior: initialize a seen-keys set from `prior` (preserving `prior` unchanged in the result),
@@ -111,7 +111,7 @@ callable that raises on any item propagates as `ReducerError`. The reducer does 
 update with a key matching an existing item REPLACE the existing item in place; items with novel keys are
 appended at the end of the list in the order they appear in the update. The `key` parameter is a required
 callable mapping an item to its merge key — the spec does NOT default this; keyed merge without a key
-function is meaningless and a factory call with `key=None` raises `reducer_configuration_invalid` at field
+function is meaningless and a factory call with `key: null` raises `reducer_configuration_invalid` at field
 registration time. Behavior: build a `key_to_idx` index from `prior` (when `prior` contains duplicate keys,
 the index MUST hold the LAST index for each duplicate key — implementations whose native dict construction
 uses first-wins semantics MUST iterate explicitly to enforce last-wins); for each item in `update`, if its
@@ -253,7 +253,7 @@ identifiers (as an error class, error code, or tagged discriminant, per the lang
 - `conflicting_projection_forms` — a subgraph-as-node declares both the same-name projection sets and an
   explicit `inputs`/`outputs` mapping (the two are mutually exclusive).
 - `reducer_configuration_invalid` — a reducer factory was supplied invalid construction parameters
-  (e.g., `bounded_append(max_len=0)`, `merge_by_key(key=None)`). Raised at field registration / graph
+  (e.g., `bounded_append(max_len: 0)`, `merge_by_key(key: null)`). Raised at field registration / graph
   compilation time, before any node body runs. Distinct from `conflicting_reducers`, which is about
   the reducer-declaration shape across multiple reducers on the same field; `reducer_configuration_invalid`
   is about parameters supplied to a single reducer factory.
@@ -282,8 +282,8 @@ and is invisible to nodes that don't opt into middleware.
 
 **Middleware.** An async callable with the shape:
 
-```python
-async def middleware(state, next) -> partial_update
+```text
+middleware(state, next) -> partial_update
 ```
 
 where:
@@ -345,15 +345,15 @@ The two phases are tied to a single position in the chain: if `m1` is outermost,
 runs first AND `m1`'s post-phase runs last. Pre-order and post-order are not configured
 independently. Concretely, a middleware function carries both phases:
 
-```python
-async def my_middleware(state, next):
-    # ── pre-node phase: runs on the way IN ──
-    started_at = time.time()
+```text
+middleware my_middleware(state, next):
+    // pre-node phase: runs on the way IN
+    started_at = now()
 
-    partial_update = await next(state)   # the rest of the chain (and eventually the node) runs here
+    partial_update = await next(state)   // the rest of the chain (and eventually the node) runs here
 
-    # ── post-node phase: runs on the way OUT ──
-    log(f"node took {time.time() - started_at}s")
+    // post-node phase: runs on the way OUT
+    log("node took " + (now() - started_at) + "s")
     return partial_update
 ```
 
@@ -442,8 +442,8 @@ under the prefix `openarmature.`.
 graph-engine §4 error categories into status `ERROR` with a category-bearing description.
 
 **Trace.** OTel's term for a complete tree of spans rooted at a single trace ID. By default, one
-outermost graph invocation produces one trace; subgraphs (whether composed via
-`add_subgraph_node` or instantiated by a fan-out per pipeline-utilities §9) participate in the
+outermost graph invocation produces one trace; subgraphs (whether composed as a
+subgraph node or instantiated by a fan-out per pipeline-utilities §9) participate in the
 parent invocation's trace as nested spans. Implementations MUST also support an opt-in
 **detached** mode for specific subgraphs or fan-outs (§4.4), where the subgraph or fan-out gets
 its own trace and the parent's dispatch span carries an OTel `Link` to that new trace.
@@ -606,9 +606,11 @@ the provider-assigned relevance score, and (optionally) an echo of the document 
 
 **Rerank runtime config.** A `RuntimeConfig`-shaped record (parallel to llm-provider §6) carrying
 rerank-specific caller-supplied request parameters. Initially minimal: one declared field,
-`return_documents` (boolean, default `False`), controlling whether the provider echoes document text
+`return_documents` (boolean, default `false`), controlling whether the provider echoes document text
 on each `ScoredDocument` in the response. The field name + default match the major rerank vendors'
-wire-shape parameter (Voyage AI exposes `return_documents` defaulting `False`; Jina AI's wire default is `True`, so the §8.2 Jina mapping sends the OA value explicitly; Cohere's `/v2/rerank` has no `return_documents` field, so the §8.4 mapping treats the OA knob as a silent no-op);
+wire-shape parameter (Voyage AI exposes `return_documents` defaulting `false`; Jina AI's wire default is
+`true`, so the §8.2 Jina mapping sends the OA value explicitly; Cohere's `/v2/rerank` has no
+`return_documents` field, so the §8.4 mapping treats the OA knob as a silent no-op);
 per-vendor wire-format mappings pin the source-side translation where a vendor diverges. Plus the
 extras-pass-through bag for vendor-specific knobs.
 

@@ -2,10 +2,8 @@
 
 # Spec basis: conformance-adapter §5.5 (proposal 0116). The gate's own logic is
 # covered by tests/unit/test_conformance_capability_gate.py; what is covered here
-# is that the RUNNERS consult it, which their fixtures cannot yet demonstrate --
-# no fixture at the current spec pin carries `requires_capability` (157 / 158
-# arrive with the pin bump). Rather than let the wiring sit unexercised until
-# then, these tests inject a gate into a real activated fixture.
+# is that the RUNNERS consult it. These tests inject a gate into a real activated
+# fixture, so the check does not depend on which fixtures happen to carry one.
 
 from __future__ import annotations
 
@@ -16,9 +14,11 @@ from typing import Any, cast
 import pytest
 import yaml
 
+from . import test_llm_provider as llm_runner
 from . import test_observability as otel_runner
 from . import test_observability_langfuse as langfuse_runner
 from .harness.capabilities import RecognizedSkip
+from .harness.vocabulary import UNIMPLEMENTED_CAPABILITIES
 
 # A two-case activated Langfuse fixture; both cases pass ungated, so any failure
 # below is the gate's doing rather than the fixture's.
@@ -221,6 +221,51 @@ async def test_hand_built_134_runner_consults_the_gate(monkeypatch: pytest.Monke
     assert ran == all_cases[1:]
 
 
+def _spy_llm_runs(monkeypatch: pytest.MonkeyPatch, inject_root: dict[str, Any] | None = None) -> list[str]:
+    """Record the LLM cases that execute; optionally gate the whole fixture."""
+    ran: list[str] = []
+    original_run = llm_runner._run_one_case
+    original_load = llm_runner._load
+
+    async def _recorder(case: Any) -> None:
+        ran.append(case.get("name", "<single>"))
+        await original_run(case)
+
+    def _loader(path: Path) -> dict[str, Any]:
+        spec = original_load(path)
+        if inject_root is not None:
+            spec["requires_capability"] = inject_root
+        return spec
+
+    monkeypatch.setattr(llm_runner, "_run_one_case", _recorder)
+    monkeypatch.setattr(llm_runner, "_load", _loader)
+    return ran
+
+
+async def test_llm_runner_gates_one_case_and_runs_its_sibling(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The declared capability is true, so a gate asking for false excludes the case.
+    ran = _spy_llm_runs(monkeypatch)
+    _patch_load(monkeypatch, llm_runner, {"usage_populated": {"llm_strict_native_schema": False}})
+    await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "006-usage-accounting.yaml")
+    assert ran == ["usage_absent"]
+
+
+async def test_llm_runner_gates_a_single_case_fixture(monkeypatch: pytest.MonkeyPatch) -> None:
+    ran = _spy_llm_runs(monkeypatch, inject_root={"llm_strict_native_schema": False})
+    with pytest.raises(pytest.skip.Exception, match="llm_strict_native_schema"):
+        await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "001-basic-completion.yaml")
+    assert ran == []
+
+
+async def test_llm_runner_runs_a_single_case_fixture_whose_gate_matches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Non-vacuity for the test above: the skip came from the mismatch.
+    ran = _spy_llm_runs(monkeypatch, inject_root={"llm_strict_native_schema": True})
+    await llm_runner.test_llm_provider_fixture(llm_runner.CONFORMANCE_DIR / "001-basic-completion.yaml")
+    assert ran == ["<single>"]
+
+
 def test_otel_runner_rejects_a_gate_it_does_not_implement() -> None:
     # The OTel runner implements no gate, so an appearance must fail rather than
     # be ignored -- ignoring it would assert an arm meant for another adapter.
@@ -297,8 +342,9 @@ def test_every_gated_fixture_belongs_to_a_runner_that_implements_the_gate() -> N
     # an llm-provider / retrieval / checkpoint / prompt-management fixture would
     # parse cleanly and then be dropped on the floor by a runner that never looks
     # for it -- executing an arm meant for a different adapter class, silently.
-    # Only the Langfuse runner implements the gate today, so any gated fixture
-    # outside observability/ is a wiring gap this must surface.
+    # The Langfuse and llm-provider runners implement the gate, so a gated
+    # fixture anywhere else is a wiring gap this must surface. A directory whose
+    # capability has no runner at all runs nothing, gated or not.
     #
     # CONFORMANCE_DIR is `<submodule>/spec/observability/conformance`, so the
     # directory holding the capability folders is parents[1] (`<submodule>/spec`),
@@ -314,10 +360,11 @@ def test_every_gated_fixture_belongs_to_a_runner_that_implements_the_gate() -> N
         f"the sweep root {spec_root} does not contain the observability conformance directory, "
         f"so it scanned {len(scanned)} fixtures and would report no gated fixtures whatever lands."
     )
-    unhandled = [f for f in _gated_fixtures(spec_root) if not f.startswith("observability/")]
+    handled = ("observability/", "llm-provider/", *(f"{name}/" for name in UNIMPLEMENTED_CAPABILITIES))
+    unhandled = [f for f in _gated_fixtures(spec_root) if not f.startswith(handled)]
     assert not unhandled, (
         f"fixtures {unhandled} carry `requires_capability`, but only the observability Langfuse "
-        f"runner implements the gate. Wire it into their runner "
+        f"and llm-provider runners implement the gate. Wire it into their runner "
         f"(tests/conformance/harness/capabilities.py) before those fixtures are activated."
     )
 

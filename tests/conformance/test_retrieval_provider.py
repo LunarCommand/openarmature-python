@@ -42,7 +42,9 @@ from openarmature.retrieval import (
 )
 
 from ._deferral import skip_if_deferred
-from .harness import as_record_mapping, read_trace
+from .harness import as_record_mapping, match_wire_body, read_trace
+from .harness.mock_messages import FixtureSchemaInvalid
+from .harness.wire import check_wire_includes_body, match_wire_includes
 
 # The wire endpoint each mapping posts to, keyed by the fixture's ``mapping``
 # directive (None => the harness-internal default). The wire-capture assertion
@@ -423,21 +425,22 @@ def _check_rerank_success_invariants(
 
 def _assert_one_wire_request(
     request: httpx.Request,
-    want: Mapping[str, Any],
+    want: Mapping[str, Any] | None,
     absent_keys: list[str],
     expected_path: str,
     expected_headers: Mapping[str, str] | None = None,
     expected_base_url: str | None = None,
     expected_url: str | None = None,
 ) -> None:
-    """Assert a single captured request against one expected_wire_request body.
+    """Assert a single captured request's route, headers and absent keys, and,
+    when ``want`` is supplied, its exact body.
 
-    Checks the method (POST), the URL path, each listed key's value, and that
-    the wire body carries no key beyond those in expected_wire_request (the
-    exact key set). When ``expected_headers`` is supplied (the hosted-vendor
-    mappings' expected_wire_headers), each named request header must be present
-    with the given value (subset match; httpx header names are case-insensitive).
-    When ``expected_base_url`` is supplied (the provider's bound base_url), the
+    Checks the method (POST) and the URL path. With ``want``, each listed key's
+    value must match and the wire body may carry no key beyond those listed.
+    When ``expected_headers`` is supplied (the hosted-vendor mappings'
+    expected_wire_headers), each named request header must be present with the
+    given value (subset match; httpx header names are case-insensitive). When
+    ``expected_base_url`` is supplied (the provider's bound base_url), the
     request's origin (scheme + host + port) must match it -- this is what makes
     the base_url-override fixtures actually verify routing, since MockTransport
     intercepts every host and the path alone would pass a hardcoded-origin
@@ -462,15 +465,10 @@ def _assert_one_wire_request(
             f"wire request routed to {request.url!r}, expected origin {expected_base_url!r}"
         )
     body = cast("dict[str, Any]", json.loads(request.content))
-    for key, val in want.items():
-        assert key in body, f"wire body missing key {key!r}"
-        assert body[key] == val, f"wire body[{key!r}] = {body[key]!r} != {val!r}"
     for key in absent_keys:
         assert key not in body, f"wire body must not carry key {key!r} (absent from expected)"
-    # A field absent from expected_wire_request MUST be absent on the wire:
-    # assert the exact key set (managed keys the mapping always sends are all
-    # listed in expected_wire_request per the fixture headers).
-    assert set(body) == set(want), f"wire body key set {sorted(body)} != expected {sorted(want)}"
+    if want is not None:
+        match_wire_body(body, want)
     # expected_wire_headers (§8.2's hosted-vendor auth surface): a subset match
     # against the captured request headers, locking e.g. Authorization: Bearer
     # <api_key> without asserting the exact header set (content-type etc. remain).
@@ -486,42 +484,47 @@ def _assert_wire_requests(
     expected_path: str,
     expected_base_url: str | None = None,
 ) -> None:
-    """Assert the captured requests against expected_wire_request.
+    """Assert the captured requests against the case's wire assertions.
 
-    Supports both forms: a single dict (one request) and a list of dicts (one
-    per chunk, in arrival order) plus expected_wire_request_count. Skips when
-    the fixture declares no expected_wire_request (the pre-0077 fixtures).
-    ``expected_base_url`` (the provider's bound base_url) is asserted as the
-    request origin so the base_url-override fixtures verify routing.
+    ``expected_wire_request`` takes two forms: a single dict (one request) and
+    a list of dicts (one per chunk, in chunk order).
+    ``expected_wire_request_includes`` matches one request's body by the keys
+    it names. The count, the absent keys, the headers and the URL apply with or
+    without a body form. ``expected_base_url`` (the provider's bound base_url)
+    is asserted as the request origin so the base_url-override fixtures verify
+    routing.
     """
     expected = case.get("expected_wire_request")
-    if expected is None:
-        return
+    includes = cast("Mapping[str, Any] | None", case.get("expected_wire_request_includes"))
     count = cast("int | None", case.get("expected_wire_request_count"))
     absent_keys = cast("list[str]", case.get("expected_wire_request_absent_keys") or [])
     headers = cast("Mapping[str, str] | None", case.get("expected_wire_headers"))
     # Every request a case captures goes to the same route, so one declared URL
     # applies to each of them rather than pairing with a body by position.
     wire_url = cast("str | None", case.get("expected_wire_url"))
+    if expected is None and includes is None and count is None and not absent_keys:
+        return
+    if expected is not None and includes is not None:
+        raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_includes at one position")
+    if count is not None:
+        assert len(captured) == count, f"expected {count} requests, captured {len(captured)}"
     if isinstance(expected, list):
-        bodies = cast("list[Mapping[str, Any]]", expected)
-        if count is not None:
-            assert len(captured) == count, f"expected {count} requests, captured {len(captured)}"
+        bodies: list[Mapping[str, Any] | None] = list(cast("list[Mapping[str, Any]]", expected))
         assert len(captured) == len(bodies), (
             f"captured {len(captured)} requests, expected_wire_request lists {len(bodies)}"
         )
-        for request, want in zip(captured, bodies, strict=True):
-            _assert_one_wire_request(
-                request, want, absent_keys, expected_path, headers, expected_base_url, wire_url
-            )
-    else:
-        want = cast("Mapping[str, Any]", expected)
-        if count is not None:
-            assert len(captured) == count, f"expected {count} requests, captured {len(captured)}"
+    elif expected is not None or includes is not None:
         assert len(captured) == 1, f"single-body form expects exactly one request, captured {len(captured)}"
+        bodies = [cast("Mapping[str, Any] | None", expected)]
+    else:
+        bodies = [None] * len(captured)
+    for request, want in zip(captured, bodies, strict=True):
         _assert_one_wire_request(
-            captured[0], want, absent_keys, expected_path, headers, expected_base_url, wire_url
+            request, want, absent_keys, expected_path, headers, expected_base_url, wire_url
         )
+    if includes is not None:
+        check_wire_includes_body(includes)
+        match_wire_includes(json.loads(captured[0].content), includes)
 
 
 # -- typed-observer assertion (contains_event on the dispatched typed events) --

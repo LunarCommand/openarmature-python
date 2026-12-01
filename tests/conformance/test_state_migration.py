@@ -98,9 +98,16 @@ def _identity_passthrough(state: Any) -> Any:
     return dict(state)
 
 
-def _raises_keyerror(_state: Any) -> Any:
+# The exception each raising mock last raised, by mock name, for
+# `cause: {raised_by_mock: <mock>}` (conformance-adapter §5.8).
+_RAISED_BY_MOCK: dict[str, BaseException] = {}
+
+
+def _raises_during_migration(_state: Any) -> Any:
     # Used by 046 to verify CheckpointStateMigrationFailed routing.
-    raise KeyError("simulated buggy migration")
+    exc = RuntimeError("simulated buggy migration")
+    _RAISED_BY_MOCK["raises_during_migration"] = exc
+    raise exc
 
 
 def _should_not_run(_state: Any) -> Any:
@@ -120,7 +127,7 @@ _MOCK_LIBRARY: dict[str, Any] = {
     "add_v2_field": _add_v2_field,
     "add_v3_field": _add_v3_field,
     "identity_passthrough": _identity_passthrough,
-    "raises_keyerror": _raises_keyerror,
+    "raises_during_migration": _raises_during_migration,
     "should_not_run": _should_not_run,
     "irrelevant": _irrelevant,
 }
@@ -234,6 +241,7 @@ async def _run_one_case(case: dict[str, Any], tmp_path: Path) -> None:
     surfaces from either timing, per the compile-time-SHOULD /
     load-time-acceptable carve-out.
     """
+    _RAISED_BY_MOCK.clear()
     state_cls = _build_state_cls(case["state"], model_name=f"Case_{case['name']}")
 
     case_level_ambiguity = case.get("expected_chain_ambiguity_error")
@@ -356,10 +364,10 @@ def _assert_error(
         assert actual_attr == expected_value, f"expected {key}={expected_value!r}, got {actual_attr!r}"
     cause_spec = expected_error.get("cause")
     if cause_spec is not None:
-        cause = raised.__cause__
-        assert cause is not None, "expected __cause__ to be populated"
-        assert type(cause).__name__ == cause_spec["exception_type"], (
-            f"expected __cause__ type {cause_spec['exception_type']!r}, got {type(cause).__name__!r}"
+        mock_name = cause_spec["raised_by_mock"]
+        assert mock_name in _RAISED_BY_MOCK, f"mock {mock_name!r} raised nothing during this case"
+        assert raised.__cause__ is _RAISED_BY_MOCK[mock_name], (
+            f"expected the cause to be the exception {mock_name!r} raised; got {raised.__cause__!r}"
         )
     forbidden_categories = invariants.get("error_category_not", [])
     for forbidden in forbidden_categories:
