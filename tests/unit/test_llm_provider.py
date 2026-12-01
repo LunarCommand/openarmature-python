@@ -87,9 +87,12 @@ def test_user_message_empty_content_rejected() -> None:
         UserMessage(content="")
 
 
-def test_assistant_empty_content_without_tool_calls_rejected() -> None:
-    with pytest.raises(ValidationError):
-        AssistantMessage(content="")
+def test_assistant_empty_content_without_tool_calls_rejected_at_the_boundary() -> None:
+    # llm-provider §3: a Response cut short carries an empty assistant message,
+    # so the type builds one, and complete()'s pre-send check rejects it.
+    empty = AssistantMessage(content="")
+    with pytest.raises(ProviderInvalidRequest, match="no content and no tool calls"):
+        validate_message_list([UserMessage(content="hi"), empty, UserMessage(content="again")])
 
 
 def test_assistant_empty_content_with_tool_calls_ok() -> None:

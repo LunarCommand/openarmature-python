@@ -10,12 +10,13 @@ discriminated by ``role``: ``system``, ``user``, ``assistant``,
 need non-empty content, assistant carries optional tool_calls, tool
 needs a tool_call_id matching an earlier assistant ToolCall).
 
-Pydantic enforces the per-role constraints at message construction
+Pydantic enforces most per-role constraints at message construction
 time. List-level invariants (like "every tool message's
 ``tool_call_id`` matches an earlier assistant ``ToolCall.id``") are
 checked at the ``complete()`` boundary, not at construction (a
-single Message can't see the rest of the list). Both layers are
-required.
+single Message can't see the rest of the list), and so is an
+assistant message's non-empty content, since a response cut short
+carries an empty one. Both layers are required.
 
 Tool-call ids are preserved verbatim; implementations MUST NOT
 rewrite or normalize provider-supplied ids. The ``id`` field is a
@@ -142,18 +143,26 @@ class TextBlock(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"text"``.
-        text: A non-empty string.
+        text: A non-empty string, or the empty string when the block
+            carries a ``signature``.
+        signature: The provider's opaque reasoning-continuity token on a
+            text block it returned, or ``None``. Send it back unchanged to
+            the same provider; never construct or change it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["text"] = "text"
     text: str
+    signature: str | None = None
 
+    # llm-provider §3.1.1: empty text is valid only on a signed block.
     @model_validator(mode="after")
     def _check_text(self) -> TextBlock:
-        if not self.text:
-            raise ValueError("text block: text MUST be a non-empty string")
+        if not self.text and self.signature is None:
+            raise ValueError(
+                "text block: text MUST be a non-empty string unless the block carries a signature"
+            )
         return self
 
 
@@ -261,7 +270,8 @@ class ThinkingBlock(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"thinking"``.
-        text: The reasoning text. A non-empty string.
+        text: The reasoning text. A non-empty string, or the empty string
+            when the block carries a ``signature``.
         signature: The provider's opaque verification token, or ``None``
             when the provider carries none on the block. Never construct
             or change it.
@@ -273,10 +283,13 @@ class ThinkingBlock(BaseModel):
     text: str
     signature: str | None = None
 
+    # llm-provider §3.1.4: empty text is valid only on a signed block.
     @model_validator(mode="after")
     def _check_text(self) -> ThinkingBlock:
-        if not self.text:
-            raise ValueError("thinking block: text MUST be a non-empty string")
+        if not self.text and self.signature is None:
+            raise ValueError(
+                "thinking block: text MUST be a non-empty string unless the block carries a signature"
+            )
         return self
 
 
@@ -328,28 +341,24 @@ class UserMessage(_MessageBase):
 class AssistantMessage(_MessageBase):
     """Assistant messages carry content as a text string or an ordered
     list of text, thinking and redacted-thinking blocks, and MAY carry
-    ``tool_calls``. If ``tool_calls`` is present and non-empty,
-    ``content`` MAY be empty (the assistant is purely calling tools);
-    otherwise ``content`` MUST be a non-empty string or a non-empty list.
-    ``tool_call_id`` MUST be absent.
+    ``tool_calls``. ``tool_call_id`` MUST be absent.
+
+    ``content`` is empty only when the message carries tool calls, or on
+    a response cut short: one whose ``finish_reason`` is
+    ``"content_filter"``, ``"length"`` or ``"error"``, where it is
+    ``""``. ``complete()`` rejects a request holding an assistant message
+    with empty content and no tool calls, with ``ProviderInvalidRequest``.
 
     A response carries a block list only from a provider that surfaces
     reasoning content.
     """
 
+    # llm-provider §3: the empty-content rule is checked at the complete()
+    # boundary and on Response, not here, because a Response cut short
+    # carries an AssistantMessage with content "".
     role: Literal["assistant"] = "assistant"
     content: str | list[AssistantContentBlock] = ""
     tool_calls: list[ToolCall] | None = None
-
-    @model_validator(mode="after")
-    def _check_content_or_tools(self) -> AssistantMessage:
-        has_tool_calls = bool(self.tool_calls)
-        if not has_tool_calls and not self.content:
-            raise ValueError(
-                "assistant message: content MUST be a non-empty string or a non-empty list "
-                "of blocks when tool_calls is absent or empty"
-            )
-        return self
 
 
 # The text of an assistant message's content: a string as it is, a block list

@@ -1,0 +1,168 @@
+"""Responses cut short with no content, and the rules around them.
+
+Fixture 107 covers the strip on the OpenAI mapping. The empty-response and
+no-reask rules have fixtures only on the Gemini mapping (100, 101), so these
+cover them on the OpenAI mapping.
+"""
+
+# llm-provider §3 (empty response), §7.1 (no reask on an empty output).
+
+from __future__ import annotations
+
+import json
+import logging
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from openarmature.graph.middleware import deterministic_backoff
+from openarmature.llm import (
+    AssistantMessage,
+    LlmRetryConfig,
+    OpenAIProvider,
+    ProviderInvalidRequest,
+    ProviderInvalidResponse,
+    Response,
+    StructuredOutputInvalid,
+    TextBlock,
+    Usage,
+    UserMessage,
+)
+
+_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"name": {"type": "string"}},
+    "required": ["name"],
+}
+_USAGE = Usage(prompt_tokens=1, completion_tokens=0, total_tokens=1)
+
+
+def _provider(bodies: list[dict[str, Any]], finish_reason: str, content: str | None) -> OpenAIProvider:
+    def handler(req: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(req.content))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-x",
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": finish_reason,
+                    }
+                ],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 0, "total_tokens": 5},
+            },
+        )
+
+    return OpenAIProvider(
+        base_url="http://test", model="m", api_key="k", transport=httpx.MockTransport(handler)
+    )
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "content_filter", "error"])
+@pytest.mark.parametrize("content", [None, ""])
+async def test_a_response_cut_short_maps_to_empty_content(finish_reason: str, content: str | None) -> None:
+    provider = _provider([], finish_reason, content)
+    try:
+        response = await provider.complete([UserMessage(content="hi")])
+    finally:
+        await provider.aclose()
+    assert response.message.content == ""
+    assert response.message.tool_calls is None
+    assert response.finish_reason == finish_reason
+    assert response.usage.prompt_tokens == 5
+
+
+@pytest.mark.parametrize("content", [None, ""])
+async def test_an_empty_stop_response_is_invalid(content: str | None) -> None:
+    provider = _provider([], "stop", content)
+    try:
+        with pytest.raises(ProviderInvalidResponse, match="no content and no tool calls"):
+            await provider.complete([UserMessage(content="hi")])
+    finally:
+        await provider.aclose()
+
+
+async def test_an_empty_stop_response_with_a_schema_is_still_an_invalid_response() -> None:
+    # Not structured_output_invalid: the response itself is malformed.
+    provider = _provider([], "stop", None)
+    try:
+        with pytest.raises(ProviderInvalidResponse):
+            await provider.complete([UserMessage(content="hi")], response_schema=_SCHEMA)
+    finally:
+        await provider.aclose()
+
+
+def test_a_response_holds_empty_content_only_as_a_string_when_cut_short() -> None:
+    assert Response(message=AssistantMessage(content=""), finish_reason="length", usage=_USAGE, raw={})
+    with pytest.raises(ValidationError, match="no content and no tool calls"):
+        Response(message=AssistantMessage(content=""), finish_reason="stop", usage=_USAGE, raw={})
+    with pytest.raises(ValidationError, match="no content and no tool calls"):
+        Response(message=AssistantMessage(content=[]), finish_reason="length", usage=_USAGE, raw={})
+
+
+async def test_an_empty_structured_output_fails_with_empty_output_content() -> None:
+    provider = _provider([], "length", None)
+    try:
+        with pytest.raises(StructuredOutputInvalid) as excinfo:
+            await provider.complete([UserMessage(content="hi")], response_schema=_SCHEMA)
+    finally:
+        await provider.aclose()
+    assert excinfo.value.output_content == ""
+    assert excinfo.value.finish_reason == "length"
+
+
+async def test_an_empty_structured_output_is_not_reasked(caplog: pytest.LogCaptureFixture) -> None:
+    # Without the rule, the reask would append an empty assistant turn; the
+    # mapping would then reject the second attempt as provider_invalid_request.
+    built: list[str] = []
+
+    def reask(exc: StructuredOutputInvalid) -> str:
+        built.append(exc.output_content)
+        return "Return JSON."
+
+    bodies: list[dict[str, Any]] = []
+    provider = _provider(bodies, "length", None)
+    try:
+        with caplog.at_level(logging.WARNING), pytest.raises(StructuredOutputInvalid):
+            await provider.complete(
+                [UserMessage(content="hi")],
+                response_schema=_SCHEMA,
+                retry=LlmRetryConfig(max_attempts=3, backoff=deterministic_backoff(0), reask=reask),
+            )
+    finally:
+        await provider.aclose()
+    assert len(bodies) == 1
+    assert built == []
+    assert "reask builder raised" not in caplog.text
+
+
+async def test_a_response_cut_short_cannot_be_sent_back_as_history() -> None:
+    bodies: list[dict[str, Any]] = []
+    provider = _provider(bodies, "length", None)
+    try:
+        cut_short = await provider.complete([UserMessage(content="hi")])
+        with pytest.raises(ProviderInvalidRequest, match="no content and no tool calls"):
+            await provider.complete(
+                [UserMessage(content="hi"), cut_short.message, UserMessage(content="go on")]
+            )
+    finally:
+        await provider.aclose()
+    assert len(bodies) == 1
+
+
+async def test_a_signed_text_block_goes_out_without_its_signature() -> None:
+    bodies: list[dict[str, Any]] = []
+    provider = _provider(bodies, "stop", "ok")
+    history = AssistantMessage(
+        content=[TextBlock(text="", signature="sig-empty"), TextBlock(text="Ready.", signature="sig-text")]
+    )
+    try:
+        await provider.complete([UserMessage(content="a"), history, UserMessage(content="b")])
+    finally:
+        await provider.aclose()
+    assert bodies[0]["messages"][1] == {"role": "assistant", "content": "Ready."}

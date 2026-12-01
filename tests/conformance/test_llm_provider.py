@@ -212,9 +212,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
     "106-anthropic-foreign-empty-signed-text": "Anthropic provider not implemented",
-    "107-openai-foreign-empty-signed-and-thinking-only": (
-        "OpenAI strip and empty-content rules not implemented yet"
-    ),
 }
 
 # Per-case deferrals within an otherwise-activated fixture, keyed by

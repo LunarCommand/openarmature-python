@@ -584,7 +584,16 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                 # NOT via the classifier (structured_output_invalid stays
                 # non-transient). No graph state at the call boundary; the
                 # default classifier ignores the None state.
-                reasked = reask is not None and isinstance(exc, StructuredOutputInvalid)
+                #
+                # llm-provider §7.1: an empty output is never re-asked, since the
+                # re-ask would append it as an empty assistant turn, which §3
+                # forbids in a request. It is handled as it would be with no
+                # builder.
+                reasked = (
+                    reask is not None
+                    and isinstance(exc, StructuredOutputInvalid)
+                    and bool(exc.output_content)
+                )
                 retryable = reasked or classifier(exc, None)
                 # Re-raise on exhaustion or a non-retryable error so complete()
                 # emits the single terminal LlmFailedEvent.
@@ -592,7 +601,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                     raise
                 # Re-test inline (equivalent to ``reasked``) so the type checker
                 # narrows exc -> StructuredOutputInvalid and reask -> non-None.
-                if reask is not None and isinstance(exc, StructuredOutputInvalid):
+                if reask is not None and isinstance(exc, StructuredOutputInvalid) and exc.output_content:
                     # Feed the model its own output + the caller's correction so
                     # the next attempt is informed, not a byte-identical replay.
                     # The reask builder is caller code and is NOT exception-

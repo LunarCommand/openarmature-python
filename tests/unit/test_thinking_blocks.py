@@ -16,14 +16,17 @@ from openarmature.llm import (
     ImageBlock,
     ImageSourceURL,
     OpenAIProvider,
+    ProviderInvalidRequest,
     RedactedThinkingBlock,
     Response,
     TextBlock,
     ThinkingBlock,
     ToolCall,
+    ToolMessage,
     Usage,
     UserMessage,
     serialize_messages,
+    validate_message_list,
 )
 from openarmature.llm._event_fields import _event_request
 from openarmature.llm.providers.openai import _message_to_wire
@@ -31,6 +34,11 @@ from openarmature.llm.providers.openai import _message_to_wire
 _THOUGHT = ThinkingBlock(text="Let me reason.", signature="sig-abc")
 _REDACTED = RedactedThinkingBlock(data="opaque-blob")
 _CALL = ToolCall(id="call_1", name="lookup", arguments={"q": "moon"})
+
+
+def _tool_reply() -> ToolMessage:
+    return ToolMessage(content="found", tool_call_id="call_1")
+
 
 # ---------------------------------------------------------------------------
 # Construction
@@ -41,6 +49,14 @@ def test_a_thinking_block_needs_text_and_may_omit_its_signature() -> None:
     assert ThinkingBlock(text="t").signature is None
     with pytest.raises(ValidationError, match="non-empty"):
         ThinkingBlock(text="")
+
+
+def test_an_empty_block_is_valid_only_when_signed() -> None:
+    # llm-provider §3.1.1, §3.1.4.
+    assert ThinkingBlock(text="", signature="sig").text == ""
+    assert TextBlock(text="", signature="sig").text == ""
+    with pytest.raises(ValidationError, match="non-empty"):
+        TextBlock(text="")
 
 
 def test_an_assistant_message_carries_a_block_list() -> None:
@@ -63,9 +79,14 @@ def test_an_assistant_block_list_parses_from_dicts() -> None:
 
 
 def test_an_empty_block_list_needs_tool_calls() -> None:
-    with pytest.raises(ValidationError, match="non-empty"):
-        AssistantMessage(content=[])
-    assert AssistantMessage(content=[], tool_calls=[_CALL]).content == []
+    # The type builds it; the complete() boundary rejects it without tool calls.
+    with pytest.raises(ProviderInvalidRequest, match="no content and no tool calls"):
+        validate_message_list(
+            [UserMessage(content="q"), AssistantMessage(content=[]), UserMessage(content="r")]
+        )
+    validate_message_list(
+        [UserMessage(content="q"), AssistantMessage(content=[], tool_calls=[_CALL]), _tool_reply()]
+    )
 
 
 def test_an_image_block_is_rejected_on_an_assistant_message() -> None:
@@ -94,11 +115,32 @@ def test_thinking_beside_tool_calls_leaves_null_content() -> None:
     assert wire["tool_calls"][0]["id"] == "call_1"
 
 
-def test_thinking_alone_goes_out_as_empty_content_without_error() -> None:
-    assert _message_to_wire(AssistantMessage(content=[_THOUGHT, _REDACTED])) == {
-        "role": "assistant",
-        "content": "",
-    }
+def test_a_message_the_strip_leaves_empty_is_rejected() -> None:
+    # llm-provider §3.1.7: rejected before sending, not sent as "".
+    with pytest.raises(ProviderInvalidRequest, match="no content is left"):
+        _message_to_wire(AssistantMessage(content=[_THOUGHT, _REDACTED]))
+
+
+def test_an_empty_signed_text_block_drops_out_and_a_signed_one_keeps_its_text() -> None:
+    msg = AssistantMessage(
+        content=[TextBlock(text="", signature="sig-empty"), TextBlock(text="Ready.", signature="sig-text")]
+    )
+    assert _message_to_wire(msg) == {"role": "assistant", "content": "Ready."}
+    with pytest.raises(ProviderInvalidRequest, match="no content is left"):
+        _message_to_wire(AssistantMessage(content=[TextBlock(text="", signature="sig-empty")]))
+
+
+def test_a_thinking_only_message_with_tool_calls_still_goes_out() -> None:
+    wire = _message_to_wire(AssistantMessage(content=[_THOUGHT], tool_calls=[_CALL]))
+    assert wire["content"] is None
+    assert [tc["id"] for tc in wire["tool_calls"]] == ["call_1"]
+
+
+def test_an_empty_signed_text_block_drops_out_of_a_user_message() -> None:
+    msg = UserMessage(content=[TextBlock(text="", signature="sig"), TextBlock(text="Hi.")])
+    assert _message_to_wire(msg) == {"role": "user", "content": [{"type": "text", "text": "Hi."}]}
+    with pytest.raises(ProviderInvalidRequest, match="no content is left"):
+        _message_to_wire(UserMessage(content=[TextBlock(text="", signature="sig")]))
 
 
 # ---------------------------------------------------------------------------

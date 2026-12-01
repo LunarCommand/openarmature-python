@@ -92,7 +92,7 @@ from ..messages import (
     _assistant_text,
 )
 from ..provider import strict_mode_supported
-from ..response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage
+from ..response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage, empty_content_problem
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import (
     _augment_messages_with_schema_directive,
@@ -556,6 +556,11 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
             assistant_msg = _wire_to_assistant_message(
                 wire_msg, lenient_args=(finish_reason_typed == "error")
             )
+            # Checked before structured-output parsing, so an empty "stop"
+            # response is provider_invalid_response, not structured_output_invalid.
+            empty_problem = empty_content_problem(assistant_msg, finish_reason_typed)
+            if empty_problem is not None:
+                raise ProviderInvalidResponse(empty_problem)
         except ProviderInvalidResponse:
             raise
         except Exception as exc:
@@ -755,22 +760,34 @@ def _message_to_wire(msg: Message) -> dict[str, Any]:
         # per §8.1.1.1.
         if isinstance(msg.content, str):
             return {"role": "user", "content": msg.content}
+        # §3.1.7: signatures are stripped, and an empty text block can only be
+        # a signed one, so it carries nothing once stripped and is dropped.
+        blocks = [block for block in msg.content if not (isinstance(block, TextBlock) and not block.text)]
+        if not blocks:
+            raise ProviderInvalidRequest(
+                "user message: no content is left once its empty signed text blocks are dropped"
+            )
         return {
             "role": "user",
-            "content": [_block_to_wire(block) for block in msg.content],
+            "content": [_block_to_wire(block) for block in blocks],
         }
     if isinstance(msg, AssistantMessage):
         # §8.1.1 strip-on-send: thinking and redacted-thinking blocks have no
         # OpenAI wire form, so they are dropped and the text blocks go out as
-        # one string.
+        # one string, without their signatures.
         text = _assistant_text(msg.content)
+        # §3.1.7: a message the strip leaves with neither text nor tool calls
+        # is rejected before sending rather than sent empty.
+        if not text and not msg.tool_calls:
+            raise ProviderInvalidRequest(
+                "assistant message: no content is left once its thinking blocks and "
+                "empty signed text blocks are stripped, and it has no tool calls"
+            )
         # Tool-call-only assistants emit ``"content": null`` on the
         # wire — that's the OpenAI convention for "no textual reply,
         # only tool calls." Don't "fix" this to an empty string; the
-        # API rejects empty-string content alongside tool_calls. A message
-        # the strip left with neither text nor tool calls sends "", since
-        # §8.1.1 makes stripping raise no error.
-        wire: dict[str, Any] = {"role": "assistant", "content": text or (None if msg.tool_calls else "")}
+        # API rejects empty-string content alongside tool_calls.
+        wire: dict[str, Any] = {"role": "assistant", "content": text or None}
         if msg.tool_calls:
             wire["tool_calls"] = [
                 {

@@ -31,6 +31,7 @@ check enforces:
 - The last message before the call MUST be ``user`` or ``tool``.
 - Every ``tool`` message's ``tool_call_id`` matches the ``id`` of an
   earlier assistant ``ToolCall``.
+- No assistant message is empty: each has content or tool calls.
 
 Violations raise ``provider_invalid_request``.
 """
@@ -121,11 +122,12 @@ class Provider(Protocol):
 def validate_message_list(messages: Sequence[Message]) -> None:
     """Validate list-level invariants.
 
-    Per-message constraints (system/user need non-empty content,
-    assistant content-or-tool_calls, etc.) are enforced by Pydantic
-    on the per-role Message classes at construction time. This
-    function adds the list-level invariants Pydantic-on-Message
-    can't see.
+    Most per-message constraints (system/user need non-empty content,
+    etc.) are enforced by Pydantic on the per-role Message classes at
+    construction time. This function adds the list-level invariants
+    Pydantic-on-Message can't see, and rejects an assistant message
+    with no content and no tool calls, which can be built because a
+    response cut short carries one.
 
     Raises :class:`ProviderInvalidRequest` on the first violation.
     """
@@ -155,6 +157,12 @@ def validate_message_list(messages: Sequence[Message]) -> None:
         if idx > 0 and isinstance(msg, SystemMessage):
             raise ProviderInvalidRequest(
                 f"messages: system message MUST be the first message in the list (found at index {idx})"
+            )
+        # llm-provider §3: an empty assistant turn is invalid in a request,
+        # including one copied from a Response that was cut short.
+        if isinstance(msg, AssistantMessage) and not msg.content and not msg.tool_calls:
+            raise ProviderInvalidRequest(
+                f"messages: assistant message at index {idx} has no content and no tool calls"
             )
 
     last = messages[-1]
