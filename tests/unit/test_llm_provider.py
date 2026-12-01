@@ -87,9 +87,12 @@ def test_user_message_empty_content_rejected() -> None:
         UserMessage(content="")
 
 
-def test_assistant_empty_content_without_tool_calls_rejected() -> None:
-    with pytest.raises(ValidationError):
-        AssistantMessage(content="")
+def test_assistant_empty_content_without_tool_calls_rejected_at_the_boundary() -> None:
+    # llm-provider §3: a Response cut short carries an empty assistant message,
+    # so the type builds one, and complete()'s pre-send check rejects it.
+    empty = AssistantMessage(content="")
+    with pytest.raises(ProviderInvalidRequest, match="no content and no tool calls"):
+        validate_message_list([UserMessage(content="hi"), empty, UserMessage(content="again")])
 
 
 def test_assistant_empty_content_with_tool_calls_ok() -> None:
@@ -1480,15 +1483,10 @@ async def test_complete_structured_output_failure_event_carries_response_surface
     assert ev.error_message != str(excinfo.value)
 
 
-def test_structured_output_builder_projects_empty_content_to_none() -> None:
-    # Proposal 0082 cross-observer parity (defensive): a structured failure whose
-    # output_content is empty projects output_content to None in the built event
-    # (like the success path's `content or None`), so both observers omit it
-    # identically rather than one rendering "" and the other dropping it on a
-    # truthiness gate. The OpenAI wire can't currently produce empty content on
-    # the structured path -- an empty assistant message with no tool calls fails
-    # earlier as provider_invalid_response, and a tool_calls response skips
-    # structured validation -- so this pins the projection at the builder.
+def test_structured_output_builder_mirrors_empty_content() -> None:
+    # graph-engine §6: the failed event mirrors the error's output_content, ""
+    # included (a response cut short with no content). The observers omit an
+    # empty output themselves.
 
     provider = OpenAIProvider(base_url="http://test", model="m", api_key="k")
     exc = StructuredOutputInvalid(
@@ -1504,7 +1502,7 @@ def test_structured_output_builder_projects_empty_content_to_none() -> None:
         token_budget=None,
     )
     assert event.error_category == "structured_output_invalid"
-    assert event.output_content is None
+    assert event.output_content == ""
 
 
 async def test_a_refusal_beside_tool_calls_leaves_the_message_as_sent() -> None:

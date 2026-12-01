@@ -10,7 +10,7 @@ OpenArmature is a workflow framework for LLM pipelines and tool-calling agents: 
 
 ## Capability contracts
 
-_Sourced from openarmature-spec v0.121.0. Each entry below reproduces §1 (Purpose) and §2 (Concepts) of the capability's `spec.md` verbatim — including additions from accepted proposals that this Python implementation may not yet ship. For per-proposal implementation status (implemented / partial / textual-only / not-yet), read the `conformance.toml` manifest. Where it is depends on how you got this package. Installed from PyPI: beside this file, at `importlib.resources.files('openarmature') / 'conformance.toml'`. In a source checkout: at the repository root, since it is added to the distribution at build time rather than committed under `src/`. Check it before planning against a behaviour from an accepted proposal: the spec text above includes proposals this implementation may not ship yet, and a `partial` entry says which half is missing. This release has six. For the full spec text (execution model, error semantics, determinism, observer hooks, etc.) see the linked docs site._
+_Sourced from openarmature-spec v0.121.0. Each entry below reproduces §1 (Purpose) and §2 (Concepts) of the capability's `spec.md` verbatim — including additions from accepted proposals that this Python implementation may not yet ship. For per-proposal implementation status (implemented / partial / textual-only / not-yet), read the `conformance.toml` manifest. Where it is depends on how you got this package. Installed from PyPI: beside this file, at `importlib.resources.files('openarmature') / 'conformance.toml'`. In a source checkout: at the repository root, since it is added to the distribution at build time rather than committed under `src/`. Check it before planning against a behaviour from an accepted proposal: the spec text above includes proposals this implementation may not ship yet, and a `partial` entry says which half is missing. This release has seven. For the full spec text (execution model, error semantics, determinism, observer hooks, etc.) see the linked docs site._
 
 ### Capability: `graph-engine`
 
@@ -1195,6 +1195,13 @@ async def handle_turn(session_id: str, user_input: str) -> str:
 Redis, a flat file, whatever); the checkpointer holds the OA-side
 state and the session table holds the join keys.
 
+The history persists from turn to turn, so check each reply before a
+node appends it. A reply cut short, with `finish_reason` `"length"`,
+`"content_filter"` or `"error"`, can have empty content and no tool
+calls, and every later turn's `complete()` rejects a history that
+holds one. Leave it out, or replace it with the text you want that
+turn to say.
+
 #### When this is the right pattern
 
 - Your application has long-lived sessions with multiple LLM turns
@@ -1406,7 +1413,12 @@ MAX_TURNS = 5
 
 async def call_llm(s: AgentState) -> dict:
     response = await provider.complete(s.messages, tools=TOOLS)
-    return {"messages": [response], "turn": s.turn + 1}
+    reply = response.message
+    # A reply cut short can be empty, and a later call rejects an empty
+    # assistant turn, so it stays out of the history.
+    if not reply.content and not reply.tool_calls:
+        return {"turn": s.turn + 1}
+    return {"messages": [reply], "turn": s.turn + 1}
 
 
 async def dispatch_tools(s: AgentState) -> dict:
@@ -1449,6 +1461,12 @@ graph = builder.compile()
 The `MAX_TURNS` cap prevents runaway loops; the conditional edge
 short-circuits to `present` when the cap is hit or when the model
 returns no `tool_calls`.
+
+`call_llm` leaves out a reply with no content and no tool calls. A
+reply cut short by `finish_reason` `"length"`, `"content_filter"` or
+`"error"` can be one, and the next `complete()` would reject a history
+that holds it. The last message is then not an assistant message
+with tool calls, so the loop routes to `present`.
 
 See [`examples/tool-use`](https://openarmature.ai/examples/tool-use/) for a
 runnable version with full tool definitions, defensive handling
@@ -1517,7 +1535,7 @@ After `await provider.complete(messages, tools=[...])` returns, the shape of `Re
 
 - `finish_reason == "stop"`: assistant produced a content response. `message.content` carries the text; `message.tool_calls` is empty.
 - `finish_reason == "tool_calls"`: assistant emitted tool calls. `message.tool_calls` carries the list; `message.content` is typically empty (model didn't say anything beyond the tool calls).
-- `finish_reason == "length"` / `"content_filter"` / `"error"`: completion was cut off or refused; `message.content` may be partial or empty. A refusal from OpenAI arrives as `"content_filter"` with the refusal text as `message.content`.
+- `finish_reason == "length"` / `"content_filter"` / `"error"`: completion was cut off or refused; `message.content` may be partial, or `""` when nothing came back. A refusal from OpenAI arrives as `"content_filter"` with the refusal text as `message.content`. Don't append an empty reply to the history you send next: `complete()` rejects an assistant message with no content and no tool calls with `ProviderInvalidRequest`.
 
 `message.content` is typed as a string or a list of blocks. It is a list only when the provider surfaces reasoning, with `ThinkingBlock` / `RedactedThinkingBlock` entries beside `TextBlock`s; `OpenAIProvider` always returns a string. Narrow before treating it as text (`assert isinstance(content, str)`), and pass a list back unchanged in the next request to the same provider.
 

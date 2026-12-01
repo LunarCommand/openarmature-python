@@ -1944,7 +1944,8 @@ class LangfuseObserver:
         if self._emits_provider_payload():
             if event.input_messages:
                 input_value = self._maybe_truncate_for_input(event.input_messages)
-            if event.output_content is not None:
+            # §5.5.1: empty content (a tool-call-only or cut-short reply) has no output.
+            if event.output_content:
                 output_value = self._maybe_truncate_for_output(event.output_content)
             if event.request_extras:
                 metadata["request_extras"] = self._maybe_truncate_for_extras(dict(event.request_extras))
@@ -2044,7 +2045,7 @@ class LangfuseObserver:
         # level + category. metadata.finish_reason is added for this category by
         # _typed_event_metadata.
         if event.error_category == "structured_output_invalid":
-            if self._emits_provider_payload() and event.output_content is not None:
+            if self._emits_provider_payload() and event.output_content:
                 output_value = self._maybe_truncate_for_output(event.output_content)
             usage = self._usage_from_typed_event(event)
             if usage is not None:

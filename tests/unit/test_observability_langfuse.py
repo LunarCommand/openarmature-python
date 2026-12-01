@@ -1795,6 +1795,37 @@ async def test_structured_output_failure_generation_renders_response_surface() -
     assert gen.metadata.get("response_id") == "cc-xyz"
 
 
+async def test_an_empty_output_content_renders_no_generation_output() -> None:
+    # A cut-short reply's events carry output_content "". The output maps from
+    # the output.content attribute, which is not emitted for empty content, so
+    # neither Generation gets one. Kills an `is not None` check on either path.
+    from openarmature.observability.correlation import _reset_invocation_id, _set_invocation_id
+    from tests._helpers.typed_event import make_failed_event, make_typed_event
+
+    client = InMemoryLangfuseClient()
+    observer = LangfuseObserver(client=client, disable_provider_payload=False)
+    for invocation_id, event in [
+        ("inv-empty-ok", make_typed_event(invocation_id="inv-empty-ok", output_content="")),
+        (
+            "inv-empty-soi",
+            make_failed_event(
+                invocation_id="inv-empty-soi",
+                error_category="structured_output_invalid",
+                error_type="StructuredOutputInvalid",
+                output_content="",
+                finish_reason="length",
+            ),
+        ),
+    ]:
+        token = _set_invocation_id(invocation_id)
+        try:
+            await observer(event)
+        finally:
+            _reset_invocation_id(token)
+        gen = next(o for o in client.traces[invocation_id].observations if o.type == "generation")
+        assert gen.output is None, invocation_id
+
+
 async def test_structured_output_failure_generation_redacts_output_when_payload_disabled() -> None:
     # Payload-gated: with disable_provider_payload=True, output is redacted while
     # usage / metadata.finish_reason / ERROR level stay (proposal 0082).

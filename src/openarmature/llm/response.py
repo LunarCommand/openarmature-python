@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .messages import AssistantMessage
 
@@ -80,7 +80,10 @@ class Response(BaseModel):
 
     Attributes:
         message: The assistant message returned by the model.
-            Always ``role: "assistant"``. May carry ``tool_calls``.
+            Always ``role: "assistant"``. May carry ``tool_calls``. Its
+            content is ``""`` with no tool calls only when the response
+            was cut short, with ``finish_reason`` ``"content_filter"``,
+            ``"length"`` or ``"error"``.
         finish_reason: One of ``"stop"``, ``"length"``, ``"tool_calls"``,
             ``"content_filter"``, ``"error"``.
         usage: The token record (all ``None`` if the provider didn't
@@ -124,6 +127,37 @@ class Response(BaseModel):
     # ``gpt-4o-2024-08-06``. Mirrors gen_ai.response.model per §5.5.3.
     # ``None`` when the provider didn't return one.
     response_model: str | None = None
+
+    @model_validator(mode="after")
+    def _check_empty_content(self) -> Response:
+        problem = empty_content_problem(self.message, self.finish_reason)
+        if problem is not None:
+            raise ValueError(problem)
+        return self
+
+
+# llm-provider §3: a response with no content and no tool calls is valid only
+# when cut short, and its content is then "", not an empty list.
+_CUT_SHORT: frozenset[str] = frozenset({"content_filter", "length", "error"})
+
+
+def empty_content_problem(message: AssistantMessage, finish_reason: str) -> str | None:
+    """Return why a response's message is invalid for having no content, or
+    ``None`` when it is valid.
+
+    A message with tool calls or with content is valid. One with neither is
+    valid only as ``""`` with ``finish_reason`` ``"content_filter"``,
+    ``"length"`` or ``"error"``.
+    """
+    if message.tool_calls or message.content:
+        return None
+    if finish_reason in _CUT_SHORT and isinstance(message.content, str):
+        return None
+    return (
+        "response: an assistant message with no content and no tool calls is valid only "
+        f'as "" with finish_reason content_filter, length or error; got '
+        f"finish_reason={finish_reason!r}, content={message.content!r}"
+    )
 
 
 # Spec §6 declared-field surface: seven optional fields. Undeclared fields go in

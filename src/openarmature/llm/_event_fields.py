@@ -44,9 +44,9 @@ def serialize_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
     length of the base64 data, and its ``media_type`` and ``detail`` are
     kept. A URL image passes through unchanged.
 
-    An assistant message whose content is a block list renders block by
-    block, each block with all its fields: a thinking block's signature and a
-    redacted-thinking block's data are kept.
+    A block list renders block by block, each block with all its fields: a
+    text or thinking block's signature and a redacted-thinking block's data
+    are kept.
     """
     out: list[dict[str, Any]] = []
     for msg in messages:
@@ -59,7 +59,7 @@ def serialize_messages(messages: Sequence[Message]) -> list[dict[str, Any]]:
                 rendered_blocks: list[dict[str, Any]] = []
                 for block in msg.content:
                     if isinstance(block, TextBlock):
-                        rendered_blocks.append({"type": "text", "text": block.text})
+                        rendered_blocks.append(_text_block(block))
                     else:  # ImageBlock
                         # The ImageBlock validator already guarantees
                         # media_type when source is inline.
@@ -98,7 +98,7 @@ def _assistant_content(content: str | list[AssistantContentBlock]) -> str | list
     for block in content:
         match block:
             case TextBlock():
-                rendered.append({"type": "text", "text": block.text})
+                rendered.append(_text_block(block))
             # graph-engine §6: input_messages carries the §3 message shape, and
             # inline image bytes are the only redaction it names.
             case ThinkingBlock():
@@ -110,6 +110,13 @@ def _assistant_content(content: str | list[AssistantContentBlock]) -> str | list
                 rendered.append({"type": "redacted_thinking", "data": block.data})
             case _:
                 assert_never(block)
+    return rendered
+
+
+def _text_block(block: TextBlock) -> dict[str, Any]:
+    rendered: dict[str, Any] = {"type": "text", "text": block.text}
+    if block.signature is not None:
+        rendered["signature"] = block.signature
     return rendered
 
 

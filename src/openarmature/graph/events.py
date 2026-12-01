@@ -505,9 +505,10 @@ class LlmCompletionEvent:
     - ``output_content``: the text of the response's assistant
       message: its content string, or its text blocks joined when
       the content is a block list, without any thinking. ``None``
-      when there is no text, as on tool-call-only responses (the
+      on a tool-call-only response with no text (the
       structured-response and tool-call paths are mutually exclusive
-      at the response level).
+      at the response level), and ``""`` on a response cut short with
+      no content.
     - ``output_tool_calls``: the assistant message's output tool
       calls (the ``ToolCall`` records). Populated unconditionally;
       empty list when the response carried no tool calls. The output
@@ -578,7 +579,7 @@ class LlmCompletionEvent:
     # Non-nullable for input_messages / request_params /
     # request_extras — absence is represented as empty list / empty
     # mapping, not None. output_content stays nullable for tool-
-    # call-only assistant messages.
+    # call-only assistant messages; a cut-short reply's "" is kept.
     input_messages: list[dict[str, Any]]
     output_content: str | None
     request_params: Mapping[str, Any]
@@ -650,8 +651,10 @@ class LlmFailedEvent:
     are populated ONLY for a ``structured_output_invalid`` failure — the
     one category where the provider returned a response (content that
     failed downstream parse or validation), so this event is in effect a
-    completion whose final validation gate failed. They are ``None`` for
-    every other category (no response was received). ``output_content``
+    completion whose final validation gate failed, and ``output_content``
+    is the error's ``output_content``, ``""`` for a response cut short
+    with no content. They are ``None`` for every other category (no
+    response was received). ``output_content``
     is payload-bearing (gated observer-side by ``disable_provider_payload``
     like the success variant); the other four are not gated.
     ``error_message`` carries the failure summary plus the failing-locator

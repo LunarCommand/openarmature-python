@@ -10,15 +10,16 @@ discriminated by ``role``: ``system``, ``user``, ``assistant``,
 need non-empty content, assistant carries optional tool_calls, tool
 needs a tool_call_id matching an earlier assistant ToolCall).
 
-Pydantic enforces the per-role constraints at message construction
+Pydantic enforces most per-role constraints at message construction
 time. List-level invariants (like "every tool message's
 ``tool_call_id`` matches an earlier assistant ``ToolCall.id``") are
 checked at the ``complete()`` boundary, not at construction (a
-single Message can't see the rest of the list). Both layers are
-required.
+single Message can't see the rest of the list), and so is an
+assistant message's non-empty content, since a response cut short
+carries an empty one. Both layers are required.
 
-Tool-call ids are preserved verbatim; implementations MUST NOT
-rewrite or normalize provider-supplied ids. The ``id`` field is a
+Tool-call ids are preserved verbatim: a provider-supplied id is never
+rewritten or normalized. The ``id`` field is a
 plain ``str`` with no normalizer, so a UUID with hyphens, a
 vendor-prefixed id (``bifrost_abc-def``), or any other string shape
 round-trips unchanged.
@@ -28,15 +29,22 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
 
 class ToolCall(BaseModel):
     """An assistant's request to invoke a named tool.
 
-    ``id`` is an opaque correlator within a single message list.
-    Implementations MUST preserve provider-supplied ids verbatim;
-    neither rewriting nor normalizing.
+    ``id`` is an opaque correlator within a single message list. A
+    provider-supplied id is kept verbatim, never rewritten or
+    normalized.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -81,7 +89,7 @@ class ForceTool(BaseModel):
     you need the model to call a specific tool by name. ``type`` is the
     discriminator (``"tool"``); the wire mapping renames it
     to ``"function"`` for the OpenAI body. The
-    ``name`` MUST match a ``Tool.name`` in the supplied ``tools``
+    ``name`` must match a ``Tool.name`` in the supplied ``tools``
     list; ``validate_tool_choice`` enforces this at pre-send time and
     raises ``ProviderInvalidRequest`` on violation.
     """
@@ -142,19 +150,37 @@ class TextBlock(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"text"``.
-        text: A non-empty string.
+        text: A non-empty string, or the empty string when the block
+            carries a ``signature``.
+        signature: The provider's opaque reasoning-continuity token on a
+            text block it returned, or ``None``. Send it back unchanged to
+            the same provider; never construct or change it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["text"] = "text"
     text: str
+    signature: str | None = None
 
+    # llm-provider §3.1.1: empty text is valid only on a signed block. An
+    # empty-string signature does not count as one.
     @model_validator(mode="after")
     def _check_text(self) -> TextBlock:
-        if not self.text:
-            raise ValueError("text block: text MUST be a non-empty string")
+        if not self.text and not self.signature:
+            raise ValueError(
+                "text block: text MUST be a non-empty string unless the block carries a signature"
+            )
         return self
+
+    # An unsigned block dumps without the key, so rendered_hash and
+    # checkpointed state for unsigned blocks don't depend on the field.
+    @model_serializer(mode="wrap")
+    def _omit_unset_signature(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if self.signature is None:
+            data.pop("signature", None)
+        return data
 
 
 class ImageSourceURL(BaseModel):
@@ -163,7 +189,7 @@ class ImageSourceURL(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"url"``.
-        url: The image URL. MAY be ``http(s)://``, ``data:`` (RFC 2397
+        url: The image URL: ``http(s)://``, ``data:`` (RFC 2397
             inline data URI), or another scheme the provider documents
             support for.
     """
@@ -177,7 +203,7 @@ class ImageSourceURL(BaseModel):
 class ImageSourceInline(BaseModel):
     """Inline base64-encoded image source. The framework does not
     inspect, transcode, or re-encode the bytes; the parent ``ImageBlock``
-    MUST carry a ``media_type`` for inline sources.
+    needs a ``media_type`` for an inline source.
 
     Attributes:
         type: The discriminator literal ``"inline"``.
@@ -217,11 +243,10 @@ class ImageBlock(BaseModel):
         media_type: IANA media type. Required when source is inline.
             Permitted but redundant when source is a URL (the URL
             payload carries the content-type); the OpenAI wire path
-            currently does not surface it for URL sources, but
-            provider implementations MAY consume it as a hint.
-            Providers MUST accept ``image/png``, ``image/jpeg``,
-            ``image/webp`` at minimum and MAY accept additional
-            ``image/*`` types they document support for.
+            does not send it for URL sources, but another provider
+            may use it as a hint. Every provider accepts
+            ``image/png``, ``image/jpeg`` and ``image/webp``, and some
+            accept other ``image/*`` types they document support for.
         detail: Image-processing fidelity hint. One of ``"auto"``,
             ``"low"``, ``"high"``. ``None`` (the default) omits the
             field from the wire.
@@ -231,6 +256,9 @@ class ImageBlock(BaseModel):
 
     type: Literal["image"] = "image"
     source: ImageSource
+    # llm-provider §3.1.2: providers MUST accept image/png, image/jpeg and
+    # image/webp, and MAY accept other image/* types; a URL source's
+    # media_type MAY be consumed as a hint.
     media_type: str | None = None
     detail: Literal["auto", "low", "high"] | None = None
 
@@ -261,7 +289,8 @@ class ThinkingBlock(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"thinking"``.
-        text: The reasoning text. A non-empty string.
+        text: The reasoning text. A non-empty string, or the empty string
+            when the block carries a ``signature``.
         signature: The provider's opaque verification token, or ``None``
             when the provider carries none on the block. Never construct
             or change it.
@@ -273,10 +302,14 @@ class ThinkingBlock(BaseModel):
     text: str
     signature: str | None = None
 
+    # llm-provider §3.1.4: empty text is valid only on a signed block. An
+    # empty-string signature does not count as one.
     @model_validator(mode="after")
     def _check_text(self) -> ThinkingBlock:
-        if not self.text:
-            raise ValueError("thinking block: text MUST be a non-empty string")
+        if not self.text and not self.signature:
+            raise ValueError(
+                "thinking block: text MUST be a non-empty string unless the block carries a signature"
+            )
         return self
 
 
@@ -327,29 +360,25 @@ class UserMessage(_MessageBase):
 
 class AssistantMessage(_MessageBase):
     """Assistant messages carry content as a text string or an ordered
-    list of text, thinking and redacted-thinking blocks, and MAY carry
-    ``tool_calls``. If ``tool_calls`` is present and non-empty,
-    ``content`` MAY be empty (the assistant is purely calling tools);
-    otherwise ``content`` MUST be a non-empty string or a non-empty list.
-    ``tool_call_id`` MUST be absent.
+    list of text, thinking and redacted-thinking blocks, and can carry
+    ``tool_calls``. They take no ``tool_call_id``.
+
+    ``content`` is empty only when the message carries tool calls, or on
+    a response cut short: one whose ``finish_reason`` is
+    ``"content_filter"``, ``"length"`` or ``"error"``, where it is
+    ``""``. ``complete()`` rejects a request holding an assistant message
+    with empty content and no tool calls, with ``ProviderInvalidRequest``.
 
     A response carries a block list only from a provider that surfaces
     reasoning content.
     """
 
+    # llm-provider §3: the empty-content rule is checked at the complete()
+    # boundary and on Response, not here, because a Response cut short
+    # carries an AssistantMessage with content "".
     role: Literal["assistant"] = "assistant"
     content: str | list[AssistantContentBlock] = ""
     tool_calls: list[ToolCall] | None = None
-
-    @model_validator(mode="after")
-    def _check_content_or_tools(self) -> AssistantMessage:
-        has_tool_calls = bool(self.tool_calls)
-        if not has_tool_calls and not self.content:
-            raise ValueError(
-                "assistant message: content MUST be a non-empty string or a non-empty list "
-                "of blocks when tool_calls is absent or empty"
-            )
-        return self
 
 
 # The text of an assistant message's content: a string as it is, a block list
@@ -362,8 +391,8 @@ def _assistant_text(content: str | list[AssistantContentBlock]) -> str:
 
 class ToolMessage(_MessageBase):
     """Tool messages carry the textual result of a tool call.
-    ``tool_call_id`` MUST be present and match the ``id`` of an
-    earlier assistant ToolCall in the same message list. The
+    ``tool_call_id`` is required and must match the ``id`` of an
+    earlier assistant ``ToolCall`` in the same message list. The
     list-level matching is checked at the ``complete()`` boundary by
     :func:`provider.validate_message_list`, not at construction."""
 

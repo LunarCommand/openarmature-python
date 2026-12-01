@@ -62,6 +62,15 @@ if TYPE_CHECKING:
     from openarmature.graph.middleware import RetryConfig
 
 
+# graph-engine §6: output_content is the reply's text, null only for a
+# tool-call-only reply. A cut-short reply's "" is carried as it is.
+def _event_output_content(message: AssistantMessage) -> str | None:
+    text = _assistant_text(message.content)
+    if not text and message.tool_calls:
+        return None
+    return text
+
+
 @dataclass(frozen=True)
 class _StructuredPlan:
     """How one call obtains structured output: the messages its first attempt
@@ -584,7 +593,16 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                 # NOT via the classifier (structured_output_invalid stays
                 # non-transient). No graph state at the call boundary; the
                 # default classifier ignores the None state.
-                reasked = reask is not None and isinstance(exc, StructuredOutputInvalid)
+                #
+                # llm-provider §7.1: an empty output is never re-asked, since the
+                # re-ask would append it as an empty assistant turn, which §3
+                # forbids in a request. It is handled as it would be with no
+                # builder.
+                reasked = (
+                    reask is not None
+                    and isinstance(exc, StructuredOutputInvalid)
+                    and bool(exc.output_content)
+                )
                 retryable = reasked or classifier(exc, None)
                 # Re-raise on exhaustion or a non-retryable error so complete()
                 # emits the single terminal LlmFailedEvent.
@@ -592,7 +610,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                     raise
                 # Re-test inline (equivalent to ``reasked``) so the type checker
                 # narrows exc -> StructuredOutputInvalid and reask -> non-None.
-                if reask is not None and isinstance(exc, StructuredOutputInvalid):
+                if reask is not None and isinstance(exc, StructuredOutputInvalid) and exc.output_content:
                     # Feed the model its own output + the caller's correction so
                     # the next attempt is informed, not a byte-identical replay.
                     # The reask builder is caller code and is NOT exception-
@@ -680,15 +698,9 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             # frozen view; if a node body mutates metadata after the
             # snapshot, the event still carries the at-emission view.
             caller_metadata = dict(current_invocation_metadata())
-        # ``output_content`` is None on tool-call-only assistant
-        # messages per llm-provider §6 mutual-exclusion: the
-        # tool-call path and structured-content path are mutually
-        # exclusive at the response level, and provider.complete()
-        # leaves the AssistantMessage.content as the empty string on
-        # the tool-call path (which we project to None per the
-        # typed-event contract). A block list contributes its text blocks;
-        # thinking is not part of the output content.
-        output_content = _assistant_text(response.message.content) or None
+        # A block list contributes its text blocks; thinking is not part of
+        # the output content.
+        output_content = _event_output_content(response.message)
         return LlmCompletionEvent(
             invocation_id=invocation_id,
             correlation_id=current_correlation_id(),
@@ -770,10 +782,8 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         response_model: str | None = None
         error_message = str(exc)
         if isinstance(exc, StructuredOutputInvalid):
-            # Empty content projects to None (as the success path does with
-            # ``content or None``), so both observers omit it identically
-            # rather than one rendering "" and the other dropping it.
-            output_content = exc.output_content or None
+            # graph-engine §6: mirrors the error's output_content, "" included.
+            output_content = exc.output_content
             finish_reason = exc.finish_reason
             usage = exc.usage
             response_id = exc.response_id
@@ -887,7 +897,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                 response_model=response.response_model,
                 usage=response.usage,
                 finish_reason=response.finish_reason,
-                output_content=_assistant_text(response.message.content) or None,
+                output_content=_event_output_content(response.message),
                 # Proposal 0076: the attempt's output tool calls — the
                 # OTel observer renders the output tool-call span
                 # attributes from this per-attempt event.
@@ -903,9 +913,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         response_fields: dict[str, Any] = {}
         if isinstance(exc, StructuredOutputInvalid):
             response_fields = {
-                # Empty content -> None (as the success path projects), so both
-                # observers omit it identically.
-                "output_content": exc.output_content or None,
+                "output_content": exc.output_content,
                 "finish_reason": exc.finish_reason,
                 "usage": exc.usage,
                 "response_id": exc.response_id,

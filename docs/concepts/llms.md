@@ -211,7 +211,10 @@ number. Or the reply can be cut off mid-object because it hit
 `max_tokens`, in which case nothing was wrong with the model's answer and
 there simply was not room for it. `finish_reason` is `"length"` in the
 second case and not in the first, so a builder can say something
-different about each.
+different about each. A reply cut off before any text arrived is the
+exception: its `output_content` is `""`, the builder is not called, and
+the error is raised as if there were no builder, since re-asking would
+send the model an empty turn.
 
 How often you see the first depends on your serving stack rather than on
 your model. A schema reaches a model through two channels only: the
@@ -728,9 +731,18 @@ next call, so never build or edit one yourself. Sending the same
 history to a provider that does not surface reasoning is safe: that
 provider drops the thinking and redacted-thinking blocks before
 sending and keeps the text. `OpenAIProvider` sends the remaining text
-blocks as one string, joined without separators.
+blocks as one string, joined without separators. A message holding
+only reasoning, with no text and no tool calls, would go out empty, so
+the call raises `ProviderInvalidRequest` before sending; decide what
+that turn should say and replace it in the history you send.
 
-On the typed LLM events, `input_messages` carries thinking and
+A `TextBlock` can carry a `signature` too, when a provider attaches one
+to a text part, and a signed block may have empty text. Treat both like
+a thinking block's signature: send them back unchanged.
+`OpenAIProvider` drops the signatures and sends only the text. An empty
+signed text block has no text left, so it leaves that block out.
+
+On the typed LLM events, `input_messages` carries text, thinking and
 redacted-thinking blocks as they are, signatures and redacted data
 included. The tokens are opaque and can be large; the observers'
 payload settings apply to them as to any message content.
