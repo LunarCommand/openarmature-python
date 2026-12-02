@@ -167,6 +167,7 @@ nav:
       - Retrieval-augmented answering: examples/retrieval-rag.md
     - Providers:
       - Provider extras: examples/provider-extras.md
+      - Landing-site review: examples/landing-site-review.md
     - Observability:
       - Observer hooks: examples/observer-hooks.md
       - Langfuse observability: examples/langfuse-observability.md

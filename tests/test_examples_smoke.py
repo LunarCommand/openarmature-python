@@ -48,6 +48,7 @@ DEMOS = [
     "retrieval-rag",
     "structured-output-reask",
     "provider-extras",
+    "landing-site-review",
 ]
 
 

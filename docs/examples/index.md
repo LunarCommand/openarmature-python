@@ -4,9 +4,10 @@ End-to-end demos of `openarmature`, each framed around a small but
 plausible use case. Read top to bottom for a guided tour, or jump
 straight to whichever example covers the feature you're learning.
 
-Every demo is a standalone `main.py` you can run against any
+Every demo is a standalone `main.py`. Most run against any
 OpenAI-compatible LLM endpoint (OpenAI's public API, vLLM, LM Studio,
-llama.cpp server, etc.). All code lives under
+llama.cpp server, etc.); the landing-site review runs on the
+Anthropic Messages API. All code lives under
 [`examples/`](https://github.com/LunarCommand/openarmature-python/tree/main/examples)
 in the repo.
 
@@ -87,6 +88,10 @@ the problem you're trying to solve.
   things the `extras` container refuses. Runs with no credentials
   against a stub transport, because the outbound request body is
   the subject.
+- [**Landing-site review**](landing-site-review.md). Compare lunar
+  south-pole landing sites with Claude on `AnthropicProvider`: a
+  survey tool, extended thinking with readable reasoning summaries,
+  and thinking blocks kept in the history across tool turns.
 
 ### Observability
 

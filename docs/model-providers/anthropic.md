@@ -157,3 +157,10 @@ the default retry classifier treats as transient. A `429` carries its
 Spans and typed events name the provider `anthropic`. Pass
 `genai_system=` to the constructor to report something else, such as a
 gateway's name.
+
+## Example
+
+The [landing-site review](../examples/landing-site-review.md) example
+runs a tool-calling review on `AnthropicProvider` with extended thinking,
+printing summaries of the reasoning and keeping the thinking blocks in
+the history across tool turns.
