@@ -254,7 +254,7 @@ class OpenAIEmbeddingProvider:
         try:
             resp = await self._client.post("/v1/embeddings", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_embedding_http_error(resp)
 
@@ -266,7 +266,7 @@ class OpenAIEmbeddingProvider:
         try:
             resp = await self._client.get("/v1/models")
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_embedding_http_error(resp)
         try:
@@ -377,7 +377,9 @@ class OpenAIEmbeddingProvider:
             try:
                 resp = await self._client.post("/v1/embeddings", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"embedding request failed: {exc}") from exc
+                raise ProviderUnavailable(
+                    f"embedding request failed: {str(exc) or type(exc).__name__}"
+                ) from exc
             if resp.status_code != 200:
                 raise _classify_embedding_http_error(resp)
             return self._parse_chunk(resp)

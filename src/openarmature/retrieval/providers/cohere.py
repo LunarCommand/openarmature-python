@@ -282,7 +282,7 @@ class CohereRerankProvider:
         try:
             resp = await self._client.post("/v2/rerank", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_cohere_http_error(resp)
 
@@ -314,7 +314,7 @@ class CohereRerankProvider:
             try:
                 resp = await self._client.post("/v2/rerank", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"rerank request failed: {exc}") from exc
+                raise ProviderUnavailable(f"rerank request failed: {str(exc) or type(exc).__name__}") from exc
             if resp.status_code != 200:
                 raise _classify_cohere_http_error(resp)
             response = self._parse_response(resp, documents_list, top_k)
@@ -554,7 +554,7 @@ class CohereEmbeddingProvider:
         try:
             resp = await self._client.post("/v2/embed", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_cohere_http_error(resp)
 
@@ -656,7 +656,9 @@ class CohereEmbeddingProvider:
             try:
                 resp = await self._client.post("/v2/embed", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"embedding request failed: {exc}") from exc
+                raise ProviderUnavailable(
+                    f"embedding request failed: {str(exc) or type(exc).__name__}"
+                ) from exc
             if resp.status_code != 200:
                 raise _classify_cohere_http_error(resp)
             return self._parse_chunk(resp)

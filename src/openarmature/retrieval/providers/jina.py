@@ -259,7 +259,7 @@ class JinaEmbeddingProvider:
         try:
             resp = await self._client.post("/v1/embeddings", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_jina_http_error(resp)
 
@@ -293,7 +293,9 @@ class JinaEmbeddingProvider:
             try:
                 resp = await self._client.post("/v1/embeddings", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"embedding request failed: {exc}") from exc
+                raise ProviderUnavailable(
+                    f"embedding request failed: {str(exc) or type(exc).__name__}"
+                ) from exc
             if resp.status_code != 200:
                 raise _classify_jina_http_error(resp)
             response = self._parse_response(resp, input_strings)
@@ -515,7 +517,7 @@ class JinaRerankProvider:
         try:
             resp = await self._client.post("/v1/rerank", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_jina_http_error(resp)
 
@@ -548,7 +550,7 @@ class JinaRerankProvider:
             try:
                 resp = await self._client.post("/v1/rerank", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"rerank request failed: {exc}") from exc
+                raise ProviderUnavailable(f"rerank request failed: {str(exc) or type(exc).__name__}") from exc
             if resp.status_code != 200:
                 raise _classify_jina_http_error(resp)
             response = self._parse_response(resp, documents_list, top_k)

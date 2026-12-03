@@ -282,7 +282,7 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         try:
             resp = await self._client.get("/v1/models")
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(str(exc)) from exc
+            raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
 
         if resp.status_code != 200:
             raise classify_http_error(resp)
@@ -346,7 +346,7 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         try:
             resp = await self._client.post("/v1/chat/completions", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(str(exc)) from exc
+            raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
         if resp.status_code != 200:
             raise classify_http_error(resp)
         # Validate the response shape so a proxy answering 200 with an

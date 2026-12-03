@@ -213,7 +213,7 @@ class TeiEmbeddingProvider:
         try:
             resp = await self._client.post("/embed", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_tei_http_error(resp)
 
@@ -362,7 +362,9 @@ class TeiEmbeddingProvider:
             try:
                 resp = await self._client.post("/embed", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"embedding request failed: {exc}") from exc
+                raise ProviderUnavailable(
+                    f"embedding request failed: {str(exc) or type(exc).__name__}"
+                ) from exc
             if resp.status_code != 200:
                 raise _classify_tei_http_error(resp)
             return self._parse_chunk(resp)
@@ -480,7 +482,7 @@ class TeiRerankProvider:
         try:
             resp = await self._client.post("/rerank", json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(f"readiness probe failed: {exc}") from exc
+            raise ProviderUnavailable(f"readiness probe failed: {str(exc) or type(exc).__name__}") from exc
         if resp.status_code != 200:
             raise _classify_tei_http_error(resp)
 
@@ -583,7 +585,7 @@ class TeiRerankProvider:
             try:
                 resp = await self._client.post("/rerank", json=body)
             except httpx.HTTPError as exc:
-                raise ProviderUnavailable(f"rerank request failed: {exc}") from exc
+                raise ProviderUnavailable(f"rerank request failed: {str(exc) or type(exc).__name__}") from exc
             if resp.status_code != 200:
                 raise _classify_tei_http_error(resp)
             chunk_scored, chunk_body = self._parse_chunk(resp, len(chunk), offset)

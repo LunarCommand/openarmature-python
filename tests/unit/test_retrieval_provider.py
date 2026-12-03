@@ -2928,3 +2928,51 @@ async def test_cohere_embed_unrecognized_precision_strings_merge_rather_than_mal
         )
     finally:
         await provider.aclose()
+
+
+# --- transport errors -------------------------------------------------------
+
+
+def _timeout_handler(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectTimeout("", request=request)
+
+
+def _openai_models_probe_provider(handler: Any) -> OpenAIEmbeddingProvider:
+    return _openai_embed_provider(handler, readiness_probe="models")
+
+
+@pytest.mark.parametrize(
+    ("make", "call"),
+    [
+        pytest.param(_openai_embed_provider, "ready", id="openai-embed-probe"),
+        pytest.param(_openai_models_probe_provider, "ready", id="openai-models-probe"),
+        pytest.param(_openai_embed_provider, "embed", id="openai-embed"),
+        pytest.param(_cohere_embed_provider, "ready", id="cohere-embed-probe"),
+        pytest.param(_cohere_embed_provider, "embed", id="cohere-embed"),
+        pytest.param(_rerank_provider, "ready", id="cohere-rerank-probe"),
+        pytest.param(_rerank_provider, "rerank", id="cohere-rerank"),
+        pytest.param(_jina_embed_provider, "ready", id="jina-embed-probe"),
+        pytest.param(_jina_embed_provider, "embed", id="jina-embed"),
+        pytest.param(_jina_rerank_provider, "ready", id="jina-rerank-probe"),
+        pytest.param(_jina_rerank_provider, "rerank", id="jina-rerank"),
+        pytest.param(_tei_embed_provider, "ready", id="tei-embed-probe"),
+        pytest.param(_tei_embed_provider, "embed", id="tei-embed"),
+        pytest.param(_tei_rerank_provider, "ready", id="tei-rerank-probe"),
+        pytest.param(_tei_rerank_provider, "rerank", id="tei-rerank"),
+    ],
+)
+async def test_a_transport_error_without_a_message_is_named_by_its_type(make: Any, call: str) -> None:
+    # httpx often raises a timeout with an empty message, which would leave
+    # the error ending in a bare "failed: " that says nothing about the cause.
+    provider = make(_timeout_handler)
+    try:
+        with pytest.raises(ProviderUnavailable) as info:
+            if call == "ready":
+                await provider.ready()
+            elif call == "embed":
+                await provider.embed(["x"])
+            else:
+                await provider.rerank("q", ["d"])
+    finally:
+        await provider.aclose()
+    assert str(info.value).endswith(" failed: ConnectTimeout")

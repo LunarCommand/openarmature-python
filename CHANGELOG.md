@@ -46,6 +46,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 - **A provider call made by a node's middleware no longer parents under that node's span** (observability §5.5, proposal 0124). A guardrail or classifier call issued from node middleware, before or after `next()`, now sits under the nearest fan-out instance or branch span around the node, or the invocation span when there is none, on both the OTel and Langfuse observers. Before, both observers attached it to the calling node's span whenever that span was open: after `next()` that was every time, on both observers, because the node's completed event waits for its middleware to return, and before `next()` it depended on scheduling on OTel. The choice is now structural: when the call's event is dispatched, the engine records whether it came from the node's body, and only a body call parents under the node. Calls from the node body are unchanged.
 
+- **A transport error with no message names its type**. httpx often raises a timeout with an empty message, which left `ProviderUnavailable` blank on `OpenAIProvider` and ending in a bare `failed: ` on the embedding and rerank providers. The message now falls back to the exception's type name, such as `ConnectTimeout`.
 
 ## [0.17.0] - 2026-10-04
 
