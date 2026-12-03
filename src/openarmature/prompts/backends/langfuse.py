@@ -163,7 +163,7 @@ class LangfusePromptBackend:
             # contract these are unavailability, so the manager can fall
             # back. 4xx auth and other errors still propagate.
             raise PromptStoreUnavailable(
-                f"Langfuse unavailable fetching ({name!r}, {label!r}): {exc}",
+                f"Langfuse unavailable fetching ({name!r}, {label!r}): {str(exc) or type(exc).__name__}",
                 name=name,
                 label=label,
             ) from exc
