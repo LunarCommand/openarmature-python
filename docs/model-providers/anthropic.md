@@ -38,13 +38,16 @@ asyncio.run(main())
 
 The key is a pydantic `SecretStr`, so its repr is masked. It travels in
 the `x-api-key` header, set on each request rather than stored in the
-client's headers, and overwritten on the request once the call ends, so
-an error or response that keeps the request does not keep the key. A
-key with surrounding whitespace, a control character or a non-ASCII
-character raises `ValueError` when the provider is created, since it
-cannot be sent in a header. `base_url` defaults to
-`https://api.anthropic.com`; pass the host root of a gateway to route
-through one, without a `/v1` suffix.
+client's headers. Once the call ends, the header is overwritten on the
+httpx request and on the redirect copy a `3xx` response holds, so the
+request an error or response exposes no longer shows the key. httpx's
+transport layer keeps its own copy of the headers, though, which a
+traceback's local variables can reach, so an error tracker that records
+locals may still capture the key. A key with surrounding whitespace, a
+control character or a non-ASCII character raises `ValueError` when the
+provider is created, since it cannot be sent in a header. `base_url`
+defaults to `https://api.anthropic.com`; pass the host root of a
+gateway to route through one, without a `/v1` suffix.
 
 ## What differs from `OpenAIProvider`
 
@@ -158,6 +161,8 @@ matches what the provider sends, in which case it is ignored. A
 (`GET /v1/models/{model}`), which checks the key and that the model
 exists without billing any tokens. A missing model raises
 `ProviderInvalidModel`; a rejected key raises `ProviderAuthentication`.
+A reply that is not a model record, as a misconfigured gateway might
+send, raises `ProviderInvalidResponse`.
 
 ## Errors
 

@@ -116,41 +116,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "prompt-management/016-prompt-observability-entities-propagation": (
         "Cases shape models live in the PM-specific capability harness"
     ),
-    # Proposal 0038 (Google Gemini wire-format mapping) shipped in spec
-    # v0.32.0 but python marks it not-yet in conformance.toml — the
-    # Gemini provider isn't implemented in this release. Defer the
-    # cross-capability parse tests for the 044-053 fixtures; the
-    # `mapping: gemini` discriminator is harness-extension territory.
-    "llm-provider/044-gemini-basic-message-round-trip": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/045-gemini-function-call-flow": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/046-gemini-image-content-blocks": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/047-gemini-tool-choice-modes": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/048-gemini-runtime-config-mapping": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/049-gemini-error-mapping": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/050-gemini-structured-output-native": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/051-gemini-structured-output-fallback": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/052-gemini-thought-signature-round-trip": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
-    "llm-provider/053-cross-provider-signature-strip": (
-        "Gemini provider not implemented (0038 not-yet in conformance.toml)"
-    ),
     # Proposal 0128 (spec v0.121.0): the Anthropic, Gemini and streaming
     # fixtures use response and stream shapes the parser doesn't model yet.
     "llm-provider/084-anthropic-stream-text": ("streaming not implemented (0062)"),
@@ -158,38 +123,18 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "llm-provider/086-anthropic-stream-thinking": ("streaming not implemented (0062)"),
     "llm-provider/087-anthropic-stream-unmodeled-events": ("streaming not implemented (0062)"),
     "llm-provider/088-anthropic-stream-error-event": ("streaming not implemented (0062)"),
-    "llm-provider/089-gemini-stream-error-chunk": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/090-gemini-stream-text-usage": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/091-gemini-stream-function-call": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/092-gemini-stream-thought-and-signed-parts": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/093-gemini-stream-safety-finish": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/094-gemini-blocked-prompt-atomic": "Gemini provider not implemented (0038 not-yet)",
-    "llm-provider/095-gemini-blocked-prompt-stream": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/097-gemini-unmodeled-part": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
+    "llm-provider/089-gemini-stream-error-chunk": ("streaming not implemented (0062)"),
+    "llm-provider/090-gemini-stream-text-usage": ("streaming not implemented (0062)"),
+    "llm-provider/091-gemini-stream-function-call": ("streaming not implemented (0062)"),
+    "llm-provider/092-gemini-stream-thought-and-signed-parts": ("streaming not implemented (0062)"),
+    "llm-provider/093-gemini-stream-safety-finish": ("streaming not implemented (0062)"),
+    "llm-provider/094-gemini-blocked-prompt-atomic": "top-level call/expected fixture form not modeled",
+    "llm-provider/095-gemini-blocked-prompt-stream": ("streaming not implemented (0062)"),
+    "llm-provider/097-gemini-unmodeled-part": ("streaming not implemented (0062)"),
     "llm-provider/098-anthropic-stream-truncated": ("streaming not implemented (0062)"),
-    "llm-provider/099-gemini-stream-truncated": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "llm-provider/100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
-    "llm-provider/101-gemini-empty-structured-output-no-reask": (
-        "Gemini provider not implemented (0038 not-yet)"
-    ),
+    "llm-provider/099-gemini-stream-truncated": ("streaming not implemented (0062)"),
+    "llm-provider/101-gemini-empty-structured-output-no-reask": "wire_requests expectation not modeled",
     "llm-provider/103-anthropic-refusal-streamed": ("streaming not implemented (0062)"),
-    "llm-provider/104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "llm-provider/105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
     # Proposal 0040 (open-span metadata update) — task #22 implements
     # the §6 augmentation-event mechanism + un-defers 029/030 + 034.
@@ -535,7 +480,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     # Proposal 0062 (LLM completion streaming, v0.71.0) -- the stream-flag
     # llm-provider wire fixtures + the per-chunk LlmTokenEvent observability
     # fixtures. (117 parses cleanly and is accounted in test_observability.)
-    "llm-provider/059-openai-streaming-wire": "Proposal 0062 streaming; not implemented",
     "llm-provider/060-stream-unsupported-mapping-rejects": "Proposal 0062 streaming; not implemented",
     "observability/111-llm-token-event-dispatch-on-stream": "Proposal 0062 streaming; not implemented",
     "observability/112-llm-token-event-absent-without-stream": "Proposal 0062 streaming; not implemented",
@@ -616,14 +560,9 @@ _DEFERRED_FIXTURES: dict[str, str] = {
         "Proposal 0095 asserts per-attempt spans + wire_requests; driven via yaml in "
         "tests/unit/test_observability_otel.py::test_call_level_reask_retry_fixture"
     ),
-    # Proposal 0101 (v0.96.0) malformed usage counter.
-    "llm-provider/071-usage-counter-malformed-streaming-terminal-chunk": (
-        "Proposal 0101 usage-counter fixture model; rides the v0.17.0 fixture-wiring PR"
-    ),
     # Managed-field collision (0105/0108/0113): the per-case `invariants` block is
-    # modeled, so 072/074/075/076/079/081 parse. Of the rows below, 073/077/078
-    # use a streaming fixture shape the parser doesn't model yet, and 080 waits
-    # on the Gemini provider like the other Gemini fixtures:
+    # modeled, so 072/074/075/076/079/080/081 parse. 073/077/078 use a
+    # streaming fixture shape the parser doesn't model yet:
     "llm-provider/073-managed-stream-options-collision": (
         "Proposal 0062 streaming fixture shape (`no_token_events_emitted`) not modeled"
     ),
@@ -633,7 +572,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "llm-provider/078-managed-anthropic-stream-reject": (
         "Proposal 0062 streaming fixture shape (`token_events`) not modeled"
     ),
-    "llm-provider/080-managed-gemini-stop-merge": "Gemini provider not implemented (0038 not-yet)",
     # Proposal 0109 (v0.104.0) token-budget config extra-key handling.
     "prompt-management/037-token-budget-unrecognized-key-ignored": (
         "Proposal 0109 token_budget extra-key fixture model; rides the v0.17.0 fixture-wiring PR"

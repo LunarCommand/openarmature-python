@@ -105,17 +105,22 @@ _FINISH_REASONS: dict[str, FinishReason] = {
 class _AnthropicKeyAuth(httpx.Auth):
     # Sets the key per request, so it never sits in the client's default
     # headers, whose repr masks only Authorization-style headers. Once the
-    # request has been sent, or has failed, the header is overwritten: httpx
-    # errors and responses keep a reference to the request.
+    # request has been sent, or has failed, the header is overwritten on the
+    # request and on a 3xx response's redirect copy, since httpx errors and
+    # responses keep both. httpcore's own copy of the raw headers is out of
+    # reach here.
     def __init__(self, api_key: SecretStr) -> None:
         self._api_key = api_key
 
     async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         request.headers["x-api-key"] = self._api_key.get_secret_value()
+        response: httpx.Response | None = None
         try:
-            yield request
+            response = yield request
         finally:
             request.headers["x-api-key"] = "[redacted]"
+            if response is not None and response.next_request is not None:
+                response.next_request.headers["x-api-key"] = "[redacted]"
 
 
 class AnthropicProvider(_ProviderBase[_StructuredPlan]):
@@ -183,12 +188,13 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             ProviderAuthentication: The key was rejected.
             ProviderInvalidModel: The model does not exist.
             ProviderUnavailable: The API could not be reached.
+            ProviderInvalidResponse: The reply was not a model record.
         """
         path = f"/v1/models/{quote(self.model, safe='')}"
         try:
             resp = await self._client.get(path)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(str(exc)) from exc
+            raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
         if resp.status_code != 200:
             raise _classify_http_error(resp)
         try:
@@ -406,8 +412,9 @@ def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
     else:
         for block in msg.content:
             if isinstance(block, ThinkingBlock):
-                # §3.1.7: Anthropic signs every thinking block it emits, so an
-                # unsigned one came from another provider and is stripped.
+                # This mapping reads an unsigned thinking block as another
+                # provider's, since Anthropic signs all of its own, and
+                # §3.1.7 strips a block another provider produced.
                 if block.signature:
                     entries.append({"type": "thinking", "thinking": block.text, "signature": block.signature})
             elif isinstance(block, RedactedThinkingBlock):
@@ -480,8 +487,8 @@ def _wire_to_assistant_message(content: list[Any], *, lenient_args: bool) -> Ass
                 blocks.append(TextBlock(text=text))
         elif kind == "thinking":
             signature = entry.get("signature")
-            # Anthropic signs every thinking block, and the send side strips an
-            # unsigned one as another provider's (§3.1.7).
+            # Anthropic signs every thinking block, and the send side reads an
+            # unsigned one as another provider's and strips it.
             if not isinstance(signature, str) or not signature:
                 raise ProviderInvalidResponse("thinking entry has no signature")
             blocks.append(

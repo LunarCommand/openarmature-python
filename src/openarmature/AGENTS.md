@@ -1537,11 +1537,20 @@ After `await provider.complete(messages, tools=[...])` returns, the shape of `Re
 - `finish_reason == "tool_calls"`: assistant emitted tool calls. `message.tool_calls` carries the list; `message.content` is typically empty (model didn't say anything beyond the tool calls).
 - `finish_reason == "length"` / `"content_filter"` / `"error"`: completion was cut off or refused; `message.content` may be partial, or `""` when nothing came back. A refusal from OpenAI arrives as `"content_filter"` with the refusal text as `message.content`. Don't append an empty reply to the history you send next: `complete()` rejects an assistant message with no content and no tool calls with `ProviderInvalidRequest`.
 
-`message.content` is typed as a string or a list of blocks. It is a list only when the provider surfaces reasoning, with `ThinkingBlock` / `RedactedThinkingBlock` entries beside `TextBlock`s; `OpenAIProvider` always returns a string. Narrow before treating it as text (`assert isinstance(content, str)`), and pass a list back unchanged in the next request to the same provider.
+`message.content` is typed as a string or a list of blocks, and which one you get depends on the provider. `OpenAIProvider` always returns a string. `AnthropicProvider` always returns a list, even for a text-only reply, with `ThinkingBlock` / `RedactedThinkingBlock` entries beside the `TextBlock`s when the model reasons, and `""` when a reply cut short has nothing left. Read the text by joining the `TextBlock`s rather than asserting a string, and pass a list back unchanged in the next request to the same provider.
 
 Post-LLM logic that reads `message.content` without checking `finish_reason` misses the entire tool-calling path:
 
 ```python
+from openarmature.llm import TextBlock
+
+
+def reply_text(content: str | list) -> str:
+    if isinstance(content, str):
+        return content
+    return "".join(block.text for block in content if isinstance(block, TextBlock))
+
+
 response = await provider.complete(messages, tools=tools)
 
 if response.finish_reason == "tool_calls":
@@ -1551,9 +1560,7 @@ if response.finish_reason == "tool_calls":
         messages.append(ToolMessage(content=result, tool_call_id=tc.id))
     response = await provider.complete(messages, tools=tools)
 elif response.finish_reason == "stop":
-    content = response.message.content
-    assert isinstance(content, str)  # a list only from a provider that surfaces reasoning
-    handle_text(content)
+    handle_text(reply_text(response.message.content))
 else:
     handle_error_or_partial(response)
 ```

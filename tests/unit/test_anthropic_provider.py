@@ -1,6 +1,6 @@
 """AnthropicProvider behavior the conformance fixtures do not reach.
 
-Fixtures 033 to 039, 042, 055, 070, 078, 079, 096, 102 and 106 cover the
+Fixtures 033 to 039, 042, 055, 070, 078, 079, 086, 096, 102 and 106 cover the
 request, response and error tables. These cover construction, the key
 handling, ready(), the structured-output rejection, and the edge rows the
 fixtures leave out.
@@ -24,6 +24,7 @@ from openarmature.llm import (
     ProviderInvalidRequest,
     ProviderInvalidResponse,
     ProviderRateLimit,
+    ProviderUnavailable,
     RuntimeConfig,
     TextBlock,
     ThinkingBlock,
@@ -152,6 +153,45 @@ async def test_the_key_is_overwritten_on_the_request_a_transport_error_carries()
     cause = info.value.__cause__
     assert isinstance(cause, httpx.ConnectError)
     assert cause.request.headers["x-api-key"] == "[redacted]"
+
+
+async def test_the_key_is_overwritten_on_a_redirects_copy_of_the_request() -> None:
+    responses: list[httpx.Response] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        response = httpx.Response(307, headers={"location": "http://test/v1/elsewhere"})
+        responses.append(response)
+        return response
+
+    provider = AnthropicProvider(
+        model="claude-test", api_key=_SECRET, base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(LlmProviderError):
+        await _complete(provider, [UserMessage(content="hi")])
+    # httpx copies the headers into next_request before the auth flow's
+    # cleanup runs, so this copy keeps the key unless the cleanup reaches it.
+    [response] = responses
+    assert response.next_request is not None
+    assert response.next_request.headers["x-api-key"] == "[redacted]"
+
+
+@pytest.mark.parametrize("call", ["ready", "complete"])
+async def test_a_transport_error_without_a_message_is_named_by_its_type(call: str) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("")
+
+    provider = AnthropicProvider(
+        model="claude-test", api_key=_SECRET, base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        with pytest.raises(ProviderUnavailable) as info:
+            if call == "ready":
+                await provider.ready()
+            else:
+                await provider.complete([UserMessage(content="hi")], config=_CONFIG)
+    finally:
+        await provider.aclose()
+    assert str(info.value) == "ConnectTimeout"
 
 
 @pytest.mark.parametrize(("timeout", "connect"), [(600.0, 5.0), (2.0, 2.0)])

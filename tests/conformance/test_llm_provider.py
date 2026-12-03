@@ -153,7 +153,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     # empty-content and strip rules that came with it.
     "084-anthropic-stream-text": "streaming not implemented (0062)",
     "085-anthropic-stream-tool-input": "streaming not implemented (0062)",
-    "086-anthropic-stream-thinking": "streaming not implemented (0062)",
     "087-anthropic-stream-unmodeled-events": ("streaming not implemented (0062)"),
     "088-anthropic-stream-error-event": ("streaming not implemented (0062)"),
     "089-gemini-stream-error-chunk": (
@@ -200,6 +199,14 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
         "streamed call; streaming not implemented (0062)"
     ),
     ("078-managed-anthropic-stream-reject", "extras_stream_true_on_streamed_call_no_op"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    # Proposal 0128's streamed Anthropic thinking: the two atomic cases, which
+    # send thinking blocks back as history, run.
+    ("086-anthropic-stream-thinking", "thinking_redacted_and_text_stream"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("086-anthropic-stream-thinking", "display_omitted_gives_empty_signed_thinking_block"): (
         "streamed call; streaming not implemented (0062)"
     ),
     # Proposal 0126's streamed refusal (llm-provider §8.1.6) needs streaming,
@@ -512,8 +519,8 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
     """Verify ``actual`` matches the fixture's ``expected.response``
     block. Each ``raw_check.required_keys`` key must appear in ``raw``
     with the value the mock served for this call, and each
-    ``raw_check.equals`` key with the value given for it (other keys MAY
-    also be present)."""
+    ``raw_check.equals`` key with the value given for it. Other keys may
+    also be present."""
     expected_msg = cast("Mapping[str, Any]", expected.get("message") or {})
     if "content" in expected_msg:
         # YAML loads `null` as None — the spec sometimes uses null for
@@ -589,7 +596,9 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
                     f"served={body.get(key)!r}"
                 )
         # Fixture 001 defines equals as top-level raw keys mapped to their
-        # expected values, each compared by exact deep equality.
+        # expected values, compared by deep equality. Python's == also lets a
+        # boolean match a number, which the 0127 matching rules forbid; the
+        # 0127 note in conformance.toml lists that gap.
         equals = cast("Mapping[str, Any]", raw_check.get("equals") or {})
         for key, value in equals.items():
             assert key in actual.raw, f"raw missing key {key!r} that raw_check.equals names"
