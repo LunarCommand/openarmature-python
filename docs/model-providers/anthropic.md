@@ -127,9 +127,10 @@ Anthropic signs no text blocks. A `TextBlock` signature in your history
 came from another provider, so `AnthropicProvider` sends the text
 without it, and leaves out a block that only carried a signature.
 Anthropic does sign every thinking block, so a `ThinkingBlock` without
-a signature came from another provider too, and is left out. An
-assistant message left with nothing to send raises
-`ProviderInvalidRequest`.
+a signature came from another provider too, and is left out. A reply
+holding a thinking block without a signature raises
+`ProviderInvalidResponse`. An assistant message left with nothing to
+send raises `ProviderInvalidRequest`.
 
 The same `extras` route works for any other Messages API parameter
 without a `RuntimeConfig` field, such as `top_k` or `metadata`. The

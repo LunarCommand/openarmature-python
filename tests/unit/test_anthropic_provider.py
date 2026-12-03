@@ -296,11 +296,12 @@ async def test_a_config_without_max_tokens_is_rejected_before_sending() -> None:
     assert requests == []
 
 
-async def test_an_unsigned_thinking_block_from_another_provider_is_stripped() -> None:
+@pytest.mark.parametrize("signature", [None, ""])
+async def test_an_unsigned_thinking_block_from_another_provider_is_stripped(signature: str | None) -> None:
     requests: list[httpx.Request] = []
     history = [
         UserMessage(content="q"),
-        AssistantMessage(content=[ThinkingBlock(text="hmm"), TextBlock(text="A.")]),
+        AssistantMessage(content=[ThinkingBlock(text="hmm", signature=signature), TextBlock(text="A.")]),
         UserMessage(content="r"),
     ]
     await _complete(_provider(requests), history)
@@ -368,9 +369,18 @@ async def test_an_empty_signed_thinking_block_is_kept() -> None:
     assert response.message.content == [ThinkingBlock(text="", signature="sig"), TextBlock(text="Done.")]
 
 
-async def test_an_empty_unsigned_thinking_block_is_an_invalid_response() -> None:
-    body = _reply(content=[{"type": "thinking", "thinking": ""}, {"type": "text", "text": "Done."}])
-    with pytest.raises(ProviderInvalidResponse):
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"type": "thinking", "thinking": "hmm"},
+        {"type": "thinking", "thinking": ""},
+        {"type": "thinking", "thinking": "hmm", "signature": ""},
+        {"type": "thinking", "thinking": "hmm", "signature": None},
+    ],
+)
+async def test_a_thinking_entry_without_a_signature_is_an_invalid_response(entry: dict[str, Any]) -> None:
+    body = _reply(content=[entry, {"type": "text", "text": "Done."}])
+    with pytest.raises(ProviderInvalidResponse, match="signature"):
         await _complete(_provider([], body=body), [UserMessage(content="q")])
 
 

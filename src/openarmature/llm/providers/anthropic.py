@@ -408,7 +408,7 @@ def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
             if isinstance(block, ThinkingBlock):
                 # §3.1.7: Anthropic signs every thinking block it emits, so an
                 # unsigned one came from another provider and is stripped.
-                if block.signature is not None:
+                if block.signature:
                     entries.append({"type": "thinking", "thinking": block.text, "signature": block.signature})
             elif isinstance(block, RedactedThinkingBlock):
                 entries.append({"type": "redacted_thinking", "data": block.data})
@@ -479,10 +479,13 @@ def _wire_to_assistant_message(content: list[Any], *, lenient_args: bool) -> Ass
             if text:
                 blocks.append(TextBlock(text=text))
         elif kind == "thinking":
+            signature = entry.get("signature")
+            # Anthropic signs every thinking block, and the send side strips an
+            # unsigned one as another provider's (§3.1.7).
+            if not isinstance(signature, str) or not signature:
+                raise ProviderInvalidResponse("thinking entry has no signature")
             blocks.append(
-                ThinkingBlock.model_validate(
-                    {"text": entry.get("thinking"), "signature": entry.get("signature")}
-                )
+                ThinkingBlock.model_validate({"text": entry.get("thinking"), "signature": signature})
             )
         elif kind == "redacted_thinking":
             blocks.append(RedactedThinkingBlock.model_validate({"data": entry.get("data")}))
