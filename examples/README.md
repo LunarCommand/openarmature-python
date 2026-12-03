@@ -1,8 +1,9 @@
 # Examples
 
 End-to-end demo projects for `openarmature`. Each is a standalone
-`main.py` you can run against any OpenAI-compatible LLM endpoint
-(OpenAI's public API, vLLM, LM Studio, llama.cpp server, etc.).
+`main.py`. Most run against any OpenAI-compatible LLM endpoint
+(OpenAI's public API, vLLM, LM Studio, llama.cpp server, etc.); the
+landing-site review runs on the Anthropic Messages API.
 
 ## Demos
 
@@ -105,6 +106,17 @@ want at the call site. Demonstrates: `RuntimeConfig(extras=...)` passthrough,
 tool validation, and `stop` merging with `stop_sequences` rather than colliding
 because both realize the same wire field. Runs against a stub transport, since
 the point is the shape of the outbound request.
+
+#### [`landing-site-review/`](./landing-site-review/main.py)
+
+Compare lunar south-pole landing sites with Claude. A survey tool returns
+each site's slope, sunlight, distance to ice and Earth visibility; Claude
+weighs them with extended thinking and recommends one, and the demo prints
+summaries of its reasoning. Runs on the Anthropic Messages API, so it needs
+`ANTHROPIC_API_KEY` rather than an OpenAI-compatible endpoint.
+Demonstrates: `AnthropicProvider`, extended-thinking settings through
+`RuntimeConfig.extras`, reading a block-list reply, thinking blocks kept in
+the history across tool turns, and several tool results returned in one turn.
 
 ### Tool use
 

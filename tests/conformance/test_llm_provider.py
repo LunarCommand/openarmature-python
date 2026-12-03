@@ -1,12 +1,13 @@
-"""Run every spec llm-provider conformance fixture against OpenAIProvider.
+"""Run every spec llm-provider conformance fixture against the bundled providers.
 
 The fixtures (``spec/llm-provider/conformance/``) describe a provider's
-behavior in terms of OpenAI Chat Completions wire-format mock
-responses + expected ``Provider.complete()`` / ``Provider.ready()``
-outcomes. The harness drives the real :class:`OpenAIProvider` via
-``httpx.MockTransport`` so the wire-mapping path is exercised
-end-to-end — fixture 005 explicitly tests that mapping, so
-mocking at the Provider boundary would skip what we want to verify.
+behavior in terms of wire-format mock responses + expected
+``Provider.complete()`` / ``Provider.ready()`` outcomes. A fixture's
+``mapping`` selects the provider: :class:`AnthropicProvider` for
+``anthropic``, :class:`OpenAIProvider` when absent. The harness drives
+the real provider via ``httpx.MockTransport`` so the wire-mapping path
+is exercised end-to-end; mocking at the Provider boundary would skip
+what we want to verify.
 
 Fixture shapes the harness handles:
 
@@ -25,10 +26,11 @@ from typing import Any, Literal, cast
 
 import httpx
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from openarmature.llm import (
     TRANSIENT_CATEGORIES,
+    AnthropicProvider,
     AssistantMessage,
     ForceTool,
     LlmProviderError,
@@ -68,18 +70,9 @@ CONFORMANCE_DIR = (
 # lands the underlying support.
 _DEFERRED_FIXTURES: dict[str, str] = {
     # Proposal 0037 (Anthropic Messages mapping) is partial in
-    # conformance.toml: the thinking blocks ship (fixture 043 runs), the
-    # Anthropic provider does not yet.
-    "033-anthropic-basic-message-round-trip": "Anthropic provider not implemented",
-    "034-anthropic-tool-call-flow": "Anthropic provider not implemented",
-    "035-anthropic-image-content-blocks": "Anthropic provider not implemented",
-    "036-anthropic-tool-choice-modes": "Anthropic provider not implemented",
-    "037-anthropic-runtime-config-mapping": "Anthropic provider not implemented",
-    "038-anthropic-max-tokens-required": "Anthropic provider not implemented",
-    "039-anthropic-error-mapping": "Anthropic provider not implemented",
-    "040-anthropic-structured-output-native": "Anthropic provider not implemented",
-    "041-anthropic-structured-output-fallback": "Anthropic provider not implemented",
-    "042-anthropic-thinking-block-round-trip": "Anthropic provider not implemented",
+    # conformance.toml: the provider ships without §8.2.5 structured output.
+    "040-anthropic-structured-output-native": "Anthropic structured output (8.2.5) not implemented",
+    "041-anthropic-structured-output-fallback": "Anthropic structured output (8.2.5) not implemented",
     # Proposal 0038 (Google Gemini wire-format mapping) shipped in spec
     # v0.32.0 but python marks it not-yet — the Gemini provider isn't
     # implemented in this release.
@@ -97,10 +90,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     # Proposal 0047 (implicit prefix-cache wire-byte stability, v0.39.0)
     # — wire-byte hashing across providers. Queued for v0.13.0 LLM
     # provider hardening batch.
-    "054-openai-wire-byte-stability": ("Proposal 0047 wire-byte stability; queued for v0.13.0"),
-    "055-anthropic-wire-byte-stability": (
-        "Proposal 0047 wire-byte stability; queued for v0.13.0 (also Anthropic-pending)"
-    ),
     # Proposal 0050 (call-level retry, v0.42.0) — three fixtures exercise
     # the ``retry`` kwarg on ``complete()`` AND assert per-attempt LLM
     # spans (observability §5.5). They stay deferred in this provider
@@ -146,9 +135,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
         "test_observability_otel.py::test_call_level_reask_retry_fixture"
     ),
     # Proposal 0101 (spec v0.96.0) malformed usage counter.
-    "070-usage-counter-derived-total-unreported-addend": (
-        "Proposal 0101 derived-total addend; Anthropic provider not implemented"
-    ),
     "071-usage-counter-malformed-streaming-terminal-chunk": (
         "Proposal 0101 malformed streaming terminal chunk; streaming not implemented (0062)"
     ),
@@ -159,25 +145,16 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "077-managed-declared-stream-collision": (
         "Proposal 0108 stream collision; streaming not implemented (0062)"
     ),
-    "078-managed-anthropic-stream-reject": (
-        "Proposal 0108 managed stream reject; Anthropic provider not implemented"
-    ),
-    "079-managed-anthropic-stop-merge": ("Proposal 0108 stop merge; Anthropic provider not implemented"),
     "080-managed-gemini-stop-merge": (
         "Proposal 0108 stop merge; Gemini provider not implemented (0038 not-yet)"
     ),
     # ----- v0.18.0 spec-pin bump (v0.119.1 -> v0.121.0) -----------------
     # Proposal 0128 (spec v0.121.0): Anthropic and Gemini streaming, plus the
     # empty-content and strip rules that came with it.
-    "084-anthropic-stream-text": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "085-anthropic-stream-tool-input": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "086-anthropic-stream-thinking": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "087-anthropic-stream-unmodeled-events": (
-        "Anthropic provider not implemented; streaming not implemented (0062)"
-    ),
-    "088-anthropic-stream-error-event": (
-        "Anthropic provider not implemented; streaming not implemented (0062)"
-    ),
+    "084-anthropic-stream-text": "streaming not implemented (0062)",
+    "085-anthropic-stream-tool-input": "streaming not implemented (0062)",
+    "087-anthropic-stream-unmodeled-events": ("streaming not implemented (0062)"),
+    "088-anthropic-stream-error-event": ("streaming not implemented (0062)"),
     "089-gemini-stream-error-chunk": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
@@ -197,21 +174,18 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "095-gemini-blocked-prompt-stream": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
-    "096-anthropic-unmodeled-block-atomic": "Anthropic provider not implemented",
     "097-gemini-unmodeled-part": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
-    "098-anthropic-stream-truncated": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "098-anthropic-stream-truncated": "streaming not implemented (0062)",
     "099-gemini-stream-truncated": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
     "100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
     "101-gemini-empty-structured-output-no-reask": "Gemini provider not implemented (0038 not-yet)",
-    "102-anthropic-refusal-atomic": "Anthropic provider not implemented",
-    "103-anthropic-refusal-streamed": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "103-anthropic-refusal-streamed": "streaming not implemented (0062)",
     "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
-    "106-anthropic-foreign-empty-signed-text": "Anthropic provider not implemented",
 }
 
 # Per-case deferrals within an otherwise-activated fixture, keyed by
@@ -219,6 +193,22 @@ _DEFERRED_FIXTURES: dict[str, str] = {
 # it as a RecognizedSkip, so the deferral shows on a passing run; a pytest.skip
 # would also hide the sibling cases that do run.
 _DEFERRED_CASES: dict[tuple[str, str], str] = {
+    # Proposal 0108's stream field on the Anthropic mapping: the streamed
+    # cases need complete(stream=...), which is proposal 0062.
+    ("078-managed-anthropic-stream-reject", "extras_stream_false_on_streamed_call_rejected_pre_send"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("078-managed-anthropic-stream-reject", "extras_stream_true_on_streamed_call_no_op"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    # Proposal 0128's streamed Anthropic thinking: the two atomic cases, which
+    # send thinking blocks back as history, run.
+    ("086-anthropic-stream-thinking", "thinking_redacted_and_text_stream"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("086-anthropic-stream-thinking", "display_omitted_gives_empty_signed_thinking_block"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
     # Proposal 0126's streamed refusal (llm-provider §8.1.6) needs streaming,
     # which is proposal 0062.
     ("083-openai-refusal-finish-reason", "streamed_refusal_maps_to_content_filter"): (
@@ -284,11 +274,15 @@ def _build_handler(
     return httpx.MockTransport(handler), captured, served
 
 
+_Provider = OpenAIProvider | AnthropicProvider
+
+
 def _build_provider(
     mock_provider_cfg: Mapping[str, Any],
     *,
     model: str = "test-model",
-) -> tuple[OpenAIProvider, list[httpx.Request], dict[int, Any]]:
+    mapping: str | None = None,
+) -> tuple[_Provider, list[httpx.Request], dict[int, Any]]:
     # Some fixtures (007 ready-check) use ``health_endpoint`` instead
     # of ``responses`` — that's the same shape, just one entry.
     readiness_probe: Literal["models", "chat_completions", "both"] = "chat_completions"
@@ -316,6 +310,16 @@ def _build_provider(
             mock_provider_cfg.get("responses") or [],
         )
     transport, captured, served = _build_handler(responses)
+    if mapping == "anthropic":
+        provider: _Provider = AnthropicProvider(
+            model=model,
+            api_key=SecretStr("test-key"),
+            base_url="http://mock-llm.test",
+            transport=transport,
+        )
+        return provider, captured, served
+    if mapping is not None:
+        raise AssertionError(f"fixture names a mapping this harness does not build: {mapping!r}")
     # ``capabilities.supports_native_response_format: false`` switches
     # the provider into prompt-augmentation fallback mode for structured
     # output. Absent or true ⇒ native path (default).
@@ -447,9 +451,10 @@ def _assert_wire_expectations(
     call_spec: Mapping[str, Any],
     captured: list[httpx.Request],
     wire_count_before: int,
+    path: str,
 ) -> None:
-    """Check the wire-request assertions against the chat-completions
-    requests this call sent."""
+    """Check the wire-request assertions against the completion requests
+    this call sent to ``path``."""
     # conformance-adapter §5.16 (proposal 0127): the mapping form of
     # `expected_wire_request` and the includes form each assert that exactly
     # one request was sent; the list form names every request, in order.
@@ -459,7 +464,7 @@ def _assert_wire_expectations(
     count = call_spec.get("expected_wire_request_count")
     if exact is not None and includes is not None:
         raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_includes at one position")
-    bodies = [request_body(r) for r in captured[wire_count_before:] if r.url.path == "/v1/chat/completions"]
+    bodies = [request_body(r) for r in captured[wire_count_before:] if r.url.path == path]
     if count is not None:
         implied = None
         if includes is not None:
@@ -493,18 +498,19 @@ def _assert_wire_expectations(
             )
 
 
-def _last_chat_completions_request(
+def _last_completion_request(
     captured: list[httpx.Request],
     since: int,
+    path: str,
 ) -> httpx.Request | None:
-    """Pick the most recent /v1/chat/completions request captured at or
+    """Pick the most recent completion request to ``path`` captured at or
     after ``since`` (the wire-count baseline before this call started).
     The mock transport sees other requests too (e.g., /v1/models on
-    ready()); skipping non-chat URLs keeps the wire-shape assertions
+    ready()); skipping other URLs keeps the wire-shape assertions
     targeted at the operation under test.
     """
     for req in reversed(captured[since:]):
-        if req.url.path == "/v1/chat/completions":
+        if req.url.path == path:
             return req
     return None
 
@@ -512,15 +518,25 @@ def _last_chat_completions_request(
 def _assert_response_matches(actual: Response, expected: Mapping[str, Any], served_body: Any) -> None:
     """Verify ``actual`` matches the fixture's ``expected.response``
     block. Each ``raw_check.required_keys`` key must appear in ``raw``
-    with the value the mock served for this call (other keys MAY also
-    be present)."""
+    with the value the mock served for this call, and each
+    ``raw_check.equals`` key with the value given for it. Other keys may
+    also be present."""
     expected_msg = cast("Mapping[str, Any]", expected.get("message") or {})
     if "content" in expected_msg:
         # YAML loads `null` as None — the spec sometimes uses null for
         # tool-call-only messages; our AssistantMessage stores empty
         # string for that case.
         expected_content = expected_msg["content"]
-        actual_content = actual.message.content or None
+        actual_content: Any = actual.message.content
+        if isinstance(actual_content, list):
+            actual_content = [
+                block.model_dump(mode="json", exclude_none=True)
+                for block in cast("list[BaseModel]", actual_content)
+            ]
+        elif actual_content == "" and expected_content is None:
+            # The OpenAI fixtures write a tool-call-only reply's content as
+            # null; the message holds "".
+            actual_content = None
         assert actual_content == expected_content, (
             f"content mismatch: actual={actual_content!r}, expected={expected_content!r}"
         )
@@ -563,18 +579,31 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
         assert actual_usage == expected_usage, (
             f"usage mismatch: actual={actual_usage}, expected={expected_usage}"
         )
-    raw_check = expected.get("raw_check")
+    raw_check = cast("Mapping[str, Any] | None", expected.get("raw_check"))
     if raw_check:
+        unread = set(raw_check) - {"required_keys", "equals"}
+        assert not unread, f"raw_check carries sub-keys this runner does not apply: {sorted(unread)}"
         # Fixture 001 defines required_keys as a subset assertion: each key
         # appears in raw with the same value as the mock body.
-        assert isinstance(served_body, Mapping), "raw_check found no body served to this call"
-        body = cast("Mapping[str, Any]", served_body)
         required = cast("list[str]", raw_check.get("required_keys") or [])
-        for key in required:
-            assert key in actual.raw, f"raw missing required key {key!r}"
-            assert actual.raw[key] == body.get(key), (
-                f"raw[{key!r}] is not the value the mock served: raw={actual.raw[key]!r}, "
-                f"served={body.get(key)!r}"
+        if required:
+            assert isinstance(served_body, Mapping), "raw_check found no body served to this call"
+            body = cast("Mapping[str, Any]", served_body)
+            for key in required:
+                assert key in actual.raw, f"raw missing required key {key!r}"
+                assert actual.raw[key] == body.get(key), (
+                    f"raw[{key!r}] is not the value the mock served: raw={actual.raw[key]!r}, "
+                    f"served={body.get(key)!r}"
+                )
+        # Fixture 001 defines equals as top-level raw keys mapped to their
+        # expected values, compared by deep equality. Python's == also lets a
+        # boolean match a number, which the 0127 matching rules forbid; the
+        # 0127 note in conformance.toml lists that gap.
+        equals = cast("Mapping[str, Any]", raw_check.get("equals") or {})
+        for key, value in equals.items():
+            assert key in actual.raw, f"raw missing key {key!r} that raw_check.equals names"
+            assert actual.raw[key] == value, (
+                f"raw[{key!r}] mismatch: raw={actual.raw[key]!r}, expected={value!r}"
             )
     if "parsed" in expected:
         expected_parsed = expected["parsed"]
@@ -630,7 +659,7 @@ async def test_llm_provider_fixture(fixture_path: Path) -> None:
                 continue
             ran += 1
             try:
-                await _run_one_case(case)
+                await _run_one_case(case, mapping=spec.get("mapping"))
             except AssertionError as e:
                 raise AssertionError(f"case {case_name!r}: {e}") from e
         assert_some_case_ran(fixture_id, ran, excluded)
@@ -640,7 +669,7 @@ async def test_llm_provider_fixture(fixture_path: Path) -> None:
     gated = capability_skip_reason(spec.get("requires_capability"))
     if gated is not None:
         pytest.skip(f"{fixture_id}: {gated}")
-    await _run_one_case(spec)
+    await _run_one_case(spec, mapping=spec.get("mapping"))
 
 
 # No fixture names the model its provider is bound to; each expects it on the
@@ -658,7 +687,7 @@ def _bound_model(spec: Mapping[str, Any]) -> str:
     return "test-model"
 
 
-async def _run_one_case(spec: Mapping[str, Any]) -> None:
+async def _run_one_case(spec: Mapping[str, Any], *, mapping: str | None) -> None:
     """Run one fixture or one case from a cases-shape fixture.
 
     A case has either:
@@ -667,12 +696,36 @@ async def _run_one_case(spec: Mapping[str, Any]) -> None:
     - top-level ``mock_provider:`` configures the wire mock
     """
     mock_cfg = cast("Mapping[str, Any]", spec.get("mock_provider") or {})
-    provider, captured, served = _build_provider(mock_cfg, model=_bound_model(spec))
+    provider, captured, served = _build_provider(mock_cfg, model=_bound_model(spec), mapping=mapping)
+    sent_per_call: list[list[httpx.Request]] = []
     try:
         for call_spec in _iter_calls(spec):
+            before = len(captured)
             await _run_one_call(provider, call_spec, captured, served)
+            sent_per_call.append(captured[before:])
     finally:
         await provider.aclose()
+    identical = cast("Mapping[str, Any] | None", spec.get("expected_wire_bytes_identical"))
+    if identical is not None:
+        _assert_wire_bytes_identical(identical, sent_per_call, provider._completions_path)  # pyright: ignore[reportPrivateUsage]
+
+
+# llm-provider §8 wire-byte stability: the named calls' completion requests
+# carry byte-identical bodies, compared as sent rather than parsed.
+def _assert_wire_bytes_identical(
+    identical: Mapping[str, Any], sent_per_call: list[list[httpx.Request]], path: str
+) -> None:
+    indexes = cast("list[int]", identical["calls"])
+    assert len(indexes) >= 2, "expected_wire_bytes_identical names fewer than two calls"
+    bodies: list[bytes] = []
+    for index in indexes:
+        sent = [r for r in sent_per_call[index] if r.url.path == path]
+        assert len(sent) == 1, f"call {index} sent {len(sent)} completion request(s); expected one"
+        bodies.append(sent[0].content)
+    for index, body in zip(indexes[1:], bodies[1:], strict=True):
+        assert body == bodies[0], (
+            f"call {index}'s wire body differs from call {indexes[0]}'s:\n{body!r}\n{bodies[0]!r}"
+        )
 
 
 # Keys that may live as siblings to a ``call:`` block in a cases-shape
@@ -719,7 +772,7 @@ def _iter_calls(spec: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
 
 
 async def _run_one_call(
-    provider: OpenAIProvider,
+    provider: _Provider,
     call_spec: Mapping[str, Any],
     captured: list[httpx.Request],
     served: Mapping[int, Any],
@@ -746,6 +799,7 @@ async def _run_one_call(
         # construction in the raises path so a pydantic ValidationError
         # surfaces as ProviderInvalidRequest.
         wire_count_before = len(captured)
+        path = provider._completions_path  # pyright: ignore[reportPrivateUsage]
         if "raises" in expected:
             with pytest.raises(LlmProviderError) as excinfo:
                 try:
@@ -788,7 +842,7 @@ async def _run_one_call(
                 ),
                 retry_mw_cfg,
             )
-            last_request = _last_chat_completions_request(captured, wire_count_before)
+            last_request = _last_completion_request(captured, wire_count_before, path)
             _assert_response_matches(
                 response,
                 cast("Mapping[str, Any]", expected.get("response") or {}),
@@ -804,6 +858,7 @@ async def _run_one_call(
             call_spec=call_spec,
             captured=captured,
             wire_count_before=wire_count_before,
+            path=path,
         )
         return
 

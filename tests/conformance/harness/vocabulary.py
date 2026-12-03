@@ -145,10 +145,6 @@ UNAPPLIED_PENDING_DEFERRAL: dict[str, tuple[str, ...]] = {
     ),
     "expected_message_equal": ("032-cross-variable-substring-stability",),
     "expected_shared_prefix": ("032-cross-variable-substring-stability",),
-    "expected_wire_bytes_identical": (
-        "054-openai-wire-byte-stability",
-        "055-anthropic-wire-byte-stability",
-    ),
     "sequential_invocations": ("049-queryable-observer-lifecycle-drop",),
     "informative": ("048-queryable-observer-async-safety",),
 }
@@ -661,9 +657,17 @@ NODE_MAPPING_ALIASES: dict[str, str] = {
 # a new unread key fails, and an entry that stops being unread -- because the key
 # was wired, or the fixture stopped running -- fails until it is removed.
 KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
-    # llm-provider: only 083's two streamed cases declare this, and they wait for
-    # streaming (proposal 0062).
-    ("call", "stream"): ("083-openai-refusal-finish-reason",),
+    # llm-provider: only the streamed cases of 078, 083 and 086 declare these,
+    # and they wait for streaming (proposal 0062).
+    ("call", "stream"): (
+        "078-managed-anthropic-stream-reject",
+        "083-openai-refusal-finish-reason",
+        "086-anthropic-stream-thinking",
+    ),
+    ("expected", "token_events"): (
+        "078-managed-anthropic-stream-reject",
+        "086-anthropic-stream-thinking",
+    ),
     # pipeline-utilities: the fixture expects the recovered node's event to carry
     # post_state, which graph-engine section 6 dispatch timing and fixture 061 do
     # not allow. Awaiting a spec ruling, and the absent-keys list beside it waits
@@ -685,10 +689,12 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
         "066-call-level-reask-transient-interleave",
         "068-usage-counter-malformed-partial",
         "069-usage-counter-malformed-all",
+        "070-usage-counter-derived-total-unreported-addend",
         "072-managed-response-format-collision",
         "074-managed-structural-model-collision",
         "075-managed-declared-scalar-collision",
         "076-managed-declared-stop-merge",
+        "079-managed-anthropic-stop-merge",
         "081-managed-declared-stop-malformed",
     ),
     # observability: 035 and 036 run only in the Langfuse runner, which checks the

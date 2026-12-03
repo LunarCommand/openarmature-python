@@ -129,6 +129,7 @@ nav:
       - Checkpointing: concepts/checkpointing.md
     - Model Providers:
       - model-providers/index.md
+      - Anthropic: model-providers/anthropic.md
       - Self-hosted vLLM: model-providers/vllm.md
       - Authoring a Provider: model-providers/authoring.md
     - Retrieval Providers:
@@ -166,6 +167,7 @@ nav:
       - Retrieval-augmented answering: examples/retrieval-rag.md
     - Providers:
       - Provider extras: examples/provider-extras.md
+      - Landing-site review: examples/landing-site-review.md
     - Observability:
       - Observer hooks: examples/observer-hooks.md
       - Langfuse observability: examples/langfuse-observability.md

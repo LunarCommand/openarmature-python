@@ -723,7 +723,8 @@ else:
 ```
 
 `OpenAIProvider` never returns thinking blocks, so its replies are
-always strings.
+always strings. `AnthropicProvider` always returns a list, even for a
+text-only reply; see [Anthropic](../model-providers/anthropic.md).
 
 To continue the conversation, append the assistant message as you
 received it. The provider that issued the blocks checks them on the
@@ -883,11 +884,11 @@ classifier won't do this for them.
 ## Where to next
 
 - [Model Providers](../model-providers/index.md) for the provider
-  contract, the shipped `OpenAIProvider`, and the canonical error
-  categories.
+  contract, the shipped `OpenAIProvider` and `AnthropicProvider`, and
+  the canonical error categories.
 - [Authoring a Provider](../model-providers/authoring.md) for writing
-  a provider against a non-OpenAI wire format (Anthropic Messages,
-  Bedrock, internal gateway).
+  a provider against a wire format no shipped provider covers
+  (Bedrock, an internal gateway).
 - [API reference: `openarmature.llm`](../reference/llm.md) for the
   full surface: message types, `Response`, `RuntimeConfig`, every
   error class, validation helpers.

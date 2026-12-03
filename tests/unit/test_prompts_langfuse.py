@@ -252,6 +252,16 @@ async def test_transport_error_maps_to_store_unavailable() -> None:
         await backend.fetch("greeting", "production")
 
 
+async def test_a_transport_error_without_a_message_is_named_by_its_type() -> None:
+    # httpx often raises a timeout with an empty message, which would leave
+    # the error ending in a bare ": " that says nothing about the cause.
+    backend = LangfusePromptBackend(_FakeClient(exc=httpx.ConnectTimeout("")))
+
+    with pytest.raises(PromptStoreUnavailable) as info:
+        await backend.fetch("greeting", "production")
+    assert str(info.value).endswith(": ConnectTimeout")
+
+
 async def test_sampling_extracted_from_config() -> None:
     client = _text_client(config={"temperature": 0.0, "max_tokens": 256, "model": "gpt-4o"})
     backend = LangfusePromptBackend(_FakeClient(result=client))

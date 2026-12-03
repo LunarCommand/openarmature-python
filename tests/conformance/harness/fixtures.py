@@ -144,17 +144,30 @@ class CaseSpec(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+LlmMapping = Literal["anthropic", "gemini", "streaming_unsupported_stub"]
+
+
+class WireBytesIdentical(_ForbidExtras):
+    """The calls whose completion requests must carry byte-identical bodies."""
+
+    calls: list[int]
+
+
 class LlmProviderFixture(_ForbidExtras):
     """A fixture under ``spec/llm-provider/conformance/``.
 
     Either ``calls`` is at the top level (single-case) or wrapped in
     ``cases`` (table-style). ``mock_provider`` is always present and
-    discriminates this shape from the graph-shaped fixtures.
+    discriminates this shape from the graph-shaped fixtures. ``mapping``
+    names the wire mapping under test; absent means the OpenAI-compatible
+    one.
     """
 
     mock_provider: MockProviderConfig
+    mapping: LlmMapping | None = None
     calls: list[LlmCallSpec] | None = None
     cases: list[CaseSpec] | None = None
+    expected_wire_bytes_identical: WireBytesIdentical | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -173,6 +186,8 @@ class CasesFixture(_ForbidExtras):
     """
 
     cases: list[CaseSpec]
+    # llm-provider table fixtures name their wire mapping at the root.
+    mapping: LlmMapping | None = None
     # Shared graph-shape blocks that apply across every case. The singular
     # `subgraph` / `subgraph_with_idx` and the plural `subgraphs` map
     # (name -> graph-spec, as the parallel-branches fixtures use) may all

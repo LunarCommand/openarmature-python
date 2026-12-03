@@ -1267,6 +1267,31 @@ async def test_ready_chat_completions_network_error_surfaces_unavailable() -> No
         await provider.aclose()
 
 
+@pytest.mark.parametrize("call", ["models_probe", "chat_probe", "complete"])
+async def test_a_transport_error_without_a_message_is_named_by_its_type(call: str) -> None:
+    # httpx often raises a timeout with an empty message, and a blank
+    # ProviderUnavailable says nothing about what failed.
+    def _raises(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("")
+
+    provider = OpenAIProvider(
+        base_url="http://test",
+        model="m",
+        api_key="k",
+        transport=httpx.MockTransport(_raises),
+        readiness_probe="chat_completions" if call == "chat_probe" else "models",
+    )
+    try:
+        with pytest.raises(ProviderUnavailable) as info:
+            if call == "complete":
+                await provider.complete([UserMessage(content="go")])
+            else:
+                await provider.ready()
+    finally:
+        await provider.aclose()
+    assert str(info.value) == "ConnectTimeout"
+
+
 async def test_ready_chat_completions_200_with_error_payload_surfaces_invalid_response() -> None:
     # The residual false-green class: a proxy returning 200 with an
     # error payload (no ``choices`` field) would pass a simple status

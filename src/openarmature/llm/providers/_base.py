@@ -959,7 +959,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         try:
             resp = await self._client.post(self._completions_path, json=body)
         except httpx.HTTPError as exc:
-            raise ProviderUnavailable(str(exc)) from exc
+            raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
 
         if resp.status_code != 200:
             raise self._classify_http_error(resp)
