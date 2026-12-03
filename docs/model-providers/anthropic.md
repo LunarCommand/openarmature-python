@@ -36,9 +36,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-The key is a pydantic `SecretStr`, so it stays out of reprs, logs and
-tracebacks. It travels in the `x-api-key` header, set on each request
-rather than stored in the client's headers. `base_url` defaults to
+The key is a pydantic `SecretStr`, so its repr is masked. It travels in
+the `x-api-key` header, set on each request rather than stored in the
+client's headers, and overwritten on the request once the call ends, so
+an error or response that keeps the request does not keep the key. A
+key with surrounding whitespace, a control character or a non-ASCII
+character raises `ValueError` when the provider is created, since it
+cannot be sent in a header. `base_url` defaults to
 `https://api.anthropic.com`; pass the host root of a gateway to route
 through one, without a `/v1` suffix.
 
@@ -122,12 +126,19 @@ config = RuntimeConfig(
 Anthropic signs no text blocks. A `TextBlock` signature in your history
 came from another provider, so `AnthropicProvider` sends the text
 without it, and leaves out a block that only carried a signature.
+Anthropic does sign every thinking block, so a `ThinkingBlock` without
+a signature came from another provider too, and is left out. An
+assistant message left with nothing to send raises
+`ProviderInvalidRequest`.
 
 The same `extras` route works for any other Messages API parameter
-without a `RuntimeConfig` field, such as `top_k` or `metadata`. A few
-keys are reserved for the mapping (`model`, `messages`, `system`,
-`tools`, `tool_choice` and `stream`), and an `extras` value for one of
-them raises `ProviderInvalidRequest`.
+without a `RuntimeConfig` field, such as `top_k` or `metadata`. The
+keys the provider builds itself are reserved: `model`, `messages`,
+`system`, `tools`, `tool_choice` and `stream`, plus `temperature`,
+`top_p` and `max_tokens` when `RuntimeConfig` sets them. An `extras`
+value for a reserved key raises `ProviderInvalidRequest`, unless it
+matches what the provider sends, in which case it is ignored. A
+`stop_sequences` extra is merged with `RuntimeConfig.stop_sequences`.
 
 ## Not supported yet
 
@@ -135,6 +146,10 @@ them raises `ProviderInvalidRequest`.
   `ProviderInvalidRequest` before sending. Ask for JSON in the prompt
   and parse the reply's text yourself in the meantime.
 - **Streaming.** Calls are atomic.
+- **`disable_parallel_tool_use` and `is_error`.** The first belongs
+  inside the request's `tool_choice`, which is reserved, and the second
+  on a `tool_result` block, which `ToolMessage` has no field for, so
+  neither can be sent yet.
 
 ## `ready()`
 

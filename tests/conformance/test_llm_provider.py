@@ -151,15 +151,11 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     # ----- v0.18.0 spec-pin bump (v0.119.1 -> v0.121.0) -----------------
     # Proposal 0128 (spec v0.121.0): Anthropic and Gemini streaming, plus the
     # empty-content and strip rules that came with it.
-    "084-anthropic-stream-text": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "085-anthropic-stream-tool-input": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "086-anthropic-stream-thinking": "Anthropic provider not implemented; streaming not implemented (0062)",
-    "087-anthropic-stream-unmodeled-events": (
-        "Anthropic provider not implemented; streaming not implemented (0062)"
-    ),
-    "088-anthropic-stream-error-event": (
-        "Anthropic provider not implemented; streaming not implemented (0062)"
-    ),
+    "084-anthropic-stream-text": "streaming not implemented (0062)",
+    "085-anthropic-stream-tool-input": "streaming not implemented (0062)",
+    "086-anthropic-stream-thinking": "streaming not implemented (0062)",
+    "087-anthropic-stream-unmodeled-events": ("streaming not implemented (0062)"),
+    "088-anthropic-stream-error-event": ("streaming not implemented (0062)"),
     "089-gemini-stream-error-chunk": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
@@ -182,13 +178,13 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "097-gemini-unmodeled-part": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
-    "098-anthropic-stream-truncated": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "098-anthropic-stream-truncated": "streaming not implemented (0062)",
     "099-gemini-stream-truncated": (
         "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
     ),
     "100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
     "101-gemini-empty-structured-output-no-reask": "Gemini provider not implemented (0038 not-yet)",
-    "103-anthropic-refusal-streamed": "Anthropic provider not implemented; streaming not implemented (0062)",
+    "103-anthropic-refusal-streamed": "streaming not implemented (0062)",
     "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
 }
@@ -515,8 +511,9 @@ def _last_completion_request(
 def _assert_response_matches(actual: Response, expected: Mapping[str, Any], served_body: Any) -> None:
     """Verify ``actual`` matches the fixture's ``expected.response``
     block. Each ``raw_check.required_keys`` key must appear in ``raw``
-    with the value the mock served for this call (other keys MAY also
-    be present)."""
+    with the value the mock served for this call, and each
+    ``raw_check.equals`` key with the value given for it (other keys MAY
+    also be present)."""
     expected_msg = cast("Mapping[str, Any]", expected.get("message") or {})
     if "content" in expected_msg:
         # YAML loads `null` as None — the spec sometimes uses null for
@@ -575,18 +572,29 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
         assert actual_usage == expected_usage, (
             f"usage mismatch: actual={actual_usage}, expected={expected_usage}"
         )
-    raw_check = expected.get("raw_check")
+    raw_check = cast("Mapping[str, Any] | None", expected.get("raw_check"))
     if raw_check:
+        unread = set(raw_check) - {"required_keys", "equals"}
+        assert not unread, f"raw_check carries sub-keys this runner does not apply: {sorted(unread)}"
         # Fixture 001 defines required_keys as a subset assertion: each key
         # appears in raw with the same value as the mock body.
-        assert isinstance(served_body, Mapping), "raw_check found no body served to this call"
-        body = cast("Mapping[str, Any]", served_body)
         required = cast("list[str]", raw_check.get("required_keys") or [])
-        for key in required:
-            assert key in actual.raw, f"raw missing required key {key!r}"
-            assert actual.raw[key] == body.get(key), (
-                f"raw[{key!r}] is not the value the mock served: raw={actual.raw[key]!r}, "
-                f"served={body.get(key)!r}"
+        if required:
+            assert isinstance(served_body, Mapping), "raw_check found no body served to this call"
+            body = cast("Mapping[str, Any]", served_body)
+            for key in required:
+                assert key in actual.raw, f"raw missing required key {key!r}"
+                assert actual.raw[key] == body.get(key), (
+                    f"raw[{key!r}] is not the value the mock served: raw={actual.raw[key]!r}, "
+                    f"served={body.get(key)!r}"
+                )
+        # Fixture 001 defines equals as top-level raw keys mapped to their
+        # expected values, each compared by exact deep equality.
+        equals = cast("Mapping[str, Any]", raw_check.get("equals") or {})
+        for key, value in equals.items():
+            assert key in actual.raw, f"raw missing key {key!r} that raw_check.equals names"
+            assert actual.raw[key] == value, (
+                f"raw[{key!r}] mismatch: raw={actual.raw[key]!r}, expected={value!r}"
             )
     if "parsed" in expected:
         expected_parsed = expected["parsed"]

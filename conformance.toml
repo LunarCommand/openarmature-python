@@ -254,7 +254,7 @@ since = "0.10.0"
 [proposals."0037"]
 status = "partial"
 since = "0.18.0"
-note = "Anthropic Messages mapping, partly implemented. Done: thinking and redacted-thinking blocks on assistant messages (llm-provider 3.1.4 / 3.1.5), which the OpenAI mapping strips on send (8.1.1); AnthropicProvider for atomic calls, with the 8.2.1 request (system extraction, the tool-role collapse, content blocks, tool_choice, RuntimeConfig and its managed fields, wire-byte stability), the 8.2.2 response and the 8.2.3 errors. Fixtures 033 to 039, 042, 043, 055, 070 and 079 run, with 078's unstreamed cases. Missing: 8.2.5 structured output, so fixtures 040 and 041 stay deferred and a response_schema call is rejected before sending. Streaming is proposal 0062."
+note = "Anthropic Messages mapping, partly implemented. Done: thinking and redacted-thinking blocks on assistant messages (llm-provider 3.1.4 / 3.1.5), which the OpenAI mapping strips on send (8.1.1); AnthropicProvider for atomic calls, with the 8.2.1 request (system extraction, the tool-role collapse, content blocks, tool_choice, RuntimeConfig and its managed fields, wire-byte stability), the 8.2.2 response and the 8.2.3 errors. Fixtures 033 to 039, 042, 043, 055, 070, 079, 096, 102 and 106 run, with 078's unstreamed cases. Missing: 8.2.5 structured output, so fixtures 040 and 041 stay deferred and a response_schema call is rejected before sending. Streaming is proposal 0062."
 
 [proposals."0039"]
 status = "implemented"
@@ -369,8 +369,7 @@ since = "0.11.0"
 # ``tests/unit/test_prompts.py::
 # test_cross_variable_substring_stability_text_prompt`` and
 # ``test_cross_variable_substring_stability_chat_prompt``.
-# Anthropic / Gemini wire-byte conformance fixtures stay deferred
-# — neither provider is implemented in python today.
+# Wire-byte fixtures 054 (OpenAI) and 055 (Anthropic) both run.
 [proposals."0047"]
 status = "implemented"
 since = "0.13.0"
@@ -1047,7 +1046,7 @@ note = "A provider figure present on the wire but malformed (a token count as a 
 [proposals."0101"]
 status = "implemented"
 since = "0.17.0"
-note = "The llm sibling of 0100, whose Response.usage is an always-present record with individually-nullable counters. A counter present on the wire but malformed (non-integer, negative, boolean) is treated as not reported: that counter is null, the others stand, the verbatim value stays on raw, and the implementation MUST NOT raise / fabricate / coerce. A derived total_tokens (Anthropic) whose addend is not reported is itself null. The observability reconciliation threads the now-reachable null counter through every renderer: the graph-engine event mirrors the response, the §5.5.3 input-token span guard moves per-record -> per-field, the §11.2 histogram becomes per-counter, and the token-budget instruments do not evaluate a bound whose counter is not reported. Behavior shipped + unit-tested ahead of the pin; the llm counter + observability fixtures (070 / 071 stay provider/streaming-deferred) ride the v0.17.0 fixture-wiring PR."
+note = "The llm sibling of 0100, whose Response.usage is an always-present record with individually-nullable counters. A counter present on the wire but malformed (non-integer, negative, boolean) is treated as not reported: that counter is null, the others stand, the verbatim value stays on raw, and the implementation MUST NOT raise / fabricate / coerce. A derived total_tokens (Anthropic) whose addend is not reported is itself null. The observability reconciliation threads the now-reachable null counter through every renderer: the graph-engine event mirrors the response, the §5.5.3 input-token span guard moves per-record -> per-field, the §11.2 histogram becomes per-counter, and the token-budget instruments do not evaluate a bound whose counter is not reported. Behavior shipped + unit-tested ahead of the pin. Fixture 070 runs; 071 waits on streaming (0062); the observability fixtures ride the v0.17.0 fixture-wiring PR."
 
 # Spec v0.97.0 (proposal 0102).  A general carries error-field-assertion
 # convention; migration + render error field surfaces ratified
@@ -1231,4 +1230,4 @@ note = "Assertion matching rules, partly implemented in the conformance harness.
 [proposals."0128"]
 status = "partial"
 since = "0.18.0"
-note = "Anthropic and Gemini streaming, with the empty-content and strip rules that came with it. Done, for the types and the OpenAI-compatible mapping: a text or thinking block with empty text when it carries a signature, and the optional TextBlock signature; the 3.1.7 strip that drops an empty signed block and rejects a message it leaves empty; empty content for content_filter, length and error; an empty assistant message rejected before sending; and no reask on an empty output_content. Fixture 107 runs. Not yet: the Anthropic and Gemini mappings wait on 0037 and 0038, and the streamed halves, fixture 105 included, on 0062. Fixtures 084 to 106 are deferred."
+note = "Anthropic and Gemini streaming, with the empty-content and strip rules that came with it. Done, for the types and the OpenAI-compatible mapping: a text or thinking block with empty text when it carries a signature, and the optional TextBlock signature; the 3.1.7 strip that drops an empty signed block and rejects a message it leaves empty; empty content for content_filter, length and error; an empty assistant message rejected before sending; and no reask on an empty output_content. Fixture 107 runs. The Anthropic mapping (0037) has the atomic halves, and fixtures 096, 102 and 106 run. Not yet: the Gemini mapping waits on 0038 (fixtures 089 to 095, 097, 099 to 101 and 104), and the streamed Anthropic and OpenAI halves wait on 0062 (fixtures 084 to 088, 098, 103 and 105)."

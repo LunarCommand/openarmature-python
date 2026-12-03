@@ -22,7 +22,7 @@ API has no such parameters. ``response_schema`` is not supported yet.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from typing import Any, cast
 from urllib.parse import quote, urlparse
 
@@ -104,13 +104,18 @@ _FINISH_REASONS: dict[str, FinishReason] = {
 
 class _AnthropicKeyAuth(httpx.Auth):
     # Sets the key per request, so it never sits in the client's default
-    # headers, whose repr masks only Authorization-style headers.
+    # headers, whose repr masks only Authorization-style headers. Once the
+    # request has been sent, or has failed, the header is overwritten: httpx
+    # errors and responses keep a reference to the request.
     def __init__(self, api_key: SecretStr) -> None:
         self._api_key = api_key
 
-    def auth_flow(self, request: httpx.Request) -> Generator[httpx.Request, httpx.Response, None]:
+    async def async_auth_flow(self, request: httpx.Request) -> AsyncGenerator[httpx.Request, httpx.Response]:
         request.headers["x-api-key"] = self._api_key.get_secret_value()
-        yield request
+        try:
+            yield request
+        finally:
+            request.headers["x-api-key"] = "[redacted]"
 
 
 class AnthropicProvider(_ProviderBase[_StructuredPlan]):
@@ -126,7 +131,8 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         transport: An httpx transport to use instead of the network, for
             tests.
         timeout: Seconds before a request times out. Long ``max_tokens``
-            or extended-thinking replies can take minutes.
+            or extended-thinking replies can take minutes. Connecting
+            times out sooner, after at most 5 seconds.
         genai_system: The provider name on the typed events and spans.
         populate_caller_metadata: Whether the typed events carry the
             invocation's caller metadata.
@@ -149,6 +155,13 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
     ) -> None:
         if api_key is not None and not isinstance(api_key, SecretStr):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("api_key must be a pydantic SecretStr; wrap the key with SecretStr(...)")
+        # httpx echoes a header value it rejects in the error message, so a
+        # malformed key is refused here, by a message that leaves it out.
+        if api_key is not None and _unsafe_header_value(api_key.get_secret_value()):
+            raise ValueError(
+                "api_key has surrounding whitespace, a control character or a non-ASCII "
+                "character, so it cannot be sent in a header; check how the key was loaded"
+            )
         self.base_url = _validate_base_url(base_url)
         self.model = model
         self._genai_system = genai_system
@@ -158,7 +171,7 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             headers={"content-type": "application/json", "anthropic-version": api_version},
             auth=_AnthropicKeyAuth(api_key) if api_key is not None else None,
             transport=transport,
-            timeout=timeout,
+            timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
         )
 
     async def ready(self) -> None:
@@ -184,6 +197,10 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             raise ProviderInvalidResponse(f"GET {path} returned non-JSON body") from exc
         if not isinstance(body, dict):
             raise ProviderInvalidResponse(f"GET {path} returned a non-object body")
+        # The endpoint resolves an alias to its full ID, so `id` need not equal self.model.
+        model_id = cast("dict[str, Any]", body).get("id")
+        if not isinstance(model_id, str) or not model_id:
+            raise ProviderInvalidResponse(f"GET {path} returned no model id")
 
     # ------------------------------------------------------------------
     # The mapping's parts of complete()
@@ -333,13 +350,17 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
 # ---------------------------------------------------------------------------
 
 
+def _unsafe_header_value(value: str) -> bool:
+    return value != value.strip() or any(not (" " <= ch <= "~") for ch in value)
+
+
 def _validate_base_url(base_url: str) -> str:
     normalized = base_url.rstrip("/")
     path = urlparse(normalized).path.rstrip("/")
-    if path == "/v1" or path.endswith("/v1"):
+    if path.endswith("/v1") or path.endswith("/v1/messages"):
         raise ValueError(
-            "AnthropicProvider base_url must not end with '/v1'; the provider appends "
-            f"'/v1/messages' itself. Pass the host root instead. Got: {base_url!r}"
+            "AnthropicProvider base_url must not end with '/v1' or '/v1/messages'; the provider "
+            f"appends '/v1/messages' itself. Pass the host root instead. Got: {base_url!r}"
         )
     return normalized
 
@@ -385,10 +406,10 @@ def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
     else:
         for block in msg.content:
             if isinstance(block, ThinkingBlock):
-                thinking: dict[str, Any] = {"type": "thinking", "thinking": block.text}
+                # §3.1.7: Anthropic signs every thinking block it emits, so an
+                # unsigned one came from another provider and is stripped.
                 if block.signature is not None:
-                    thinking["signature"] = block.signature
-                entries.append(thinking)
+                    entries.append({"type": "thinking", "thinking": block.text, "signature": block.signature})
             elif isinstance(block, RedactedThinkingBlock):
                 entries.append({"type": "redacted_thinking", "data": block.data})
             elif (entry := _content_block_to_wire(block)) is not None:
@@ -398,8 +419,8 @@ def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
     # §3.1.7: a message the strip leaves empty is rejected, not sent empty.
     if not entries:
         raise ProviderInvalidRequest(
-            "assistant message: no content is left once its empty signed text blocks are "
-            "dropped, and it has no tool calls"
+            "assistant message: no content is left once the blocks another provider produced "
+            "are stripped, and it has no tool calls"
         )
     return {"role": "assistant", "content": entries}
 

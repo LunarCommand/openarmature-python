@@ -1,8 +1,8 @@
 # Authoring a Provider
 
-When you target a wire format that isn't OpenAI Chat Completions
-(Anthropic Messages, Bedrock, an internal gateway, a hand-rolled
-inference service), implement the `Provider` Protocol yourself. The
+When you target a wire format no shipped provider covers (Bedrock, an
+internal gateway, a hand-rolled inference service), implement the
+`Provider` Protocol yourself. The
 shipped `OpenAIProvider` is much larger because it handles every
 edge case; a minimum-viable Provider is closer to 60 lines.
 

@@ -90,22 +90,76 @@ def test_the_key_must_be_a_secret_str() -> None:
         AnthropicProvider(model="m", api_key=_KEY)  # pyright: ignore[reportArgumentType]
 
 
-def test_a_base_url_ending_in_v1_is_rejected() -> None:
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.anthropic.com/v1/",
+        "https://gw.example/anthropic/v1",
+        "https://api.anthropic.com/v1/messages",
+    ],
+)
+def test_a_base_url_ending_in_v1_or_the_messages_path_is_rejected(base_url: str) -> None:
     with pytest.raises(ValueError, match="/v1"):
-        AnthropicProvider(model="m", base_url="https://api.anthropic.com/v1/")
+        AnthropicProvider(model="m", base_url=base_url)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["sk-ant-test-0000\n", " sk-ant-test-0000", "sk-ant-\r\ntest-0000", "sk-ant-\x00test", "sk-ant-tést"],
+)
+def test_a_key_that_cannot_go_in_a_header_is_rejected_without_echoing_it(key: str) -> None:
+    with pytest.raises(ValueError, match="api_key") as info:
+        AnthropicProvider(model="m", api_key=SecretStr(key))
+    assert "sk-ant" not in str(info.value)
 
 
 async def test_the_key_and_version_go_on_each_request_but_not_the_client_defaults() -> None:
-    requests: list[httpx.Request] = []
-    provider = _provider(requests)
+    sent_headers: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent_headers.append(request.headers.copy())
+        return httpx.Response(200, json=_reply())
+
+    provider = AnthropicProvider(
+        model="claude-test", api_key=_SECRET, base_url="http://test", transport=httpx.MockTransport(handler)
+    )
     # httpx masks only Authorization-style headers in reprs, so the key must
     # not sit in the client's default headers.
     assert _KEY not in repr(provider._client.headers)  # pyright: ignore[reportPrivateUsage]
     await _complete(provider, [UserMessage(content="hi")])
+    [headers] = sent_headers
+    assert headers["x-api-key"] == _KEY
+    assert headers["anthropic-version"] == "2023-06-01"
+
+
+async def test_the_key_is_overwritten_on_the_request_once_the_call_returns() -> None:
+    requests: list[httpx.Request] = []
+    await _complete(_provider(requests), [UserMessage(content="hi")])
     [request] = requests
     assert request.url.path == "/v1/messages"
-    assert request.headers["x-api-key"] == _KEY
-    assert request.headers["anthropic-version"] == "2023-06-01"
+    assert request.headers["x-api-key"] == "[redacted]"
+
+
+async def test_the_key_is_overwritten_on_the_request_a_transport_error_carries() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    provider = AnthropicProvider(
+        model="claude-test", api_key=_SECRET, base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    with pytest.raises(LlmProviderError) as info:
+        await _complete(provider, [UserMessage(content="hi")])
+    cause = info.value.__cause__
+    assert isinstance(cause, httpx.ConnectError)
+    assert cause.request.headers["x-api-key"] == "[redacted]"
+
+
+@pytest.mark.parametrize(("timeout", "connect"), [(600.0, 5.0), (2.0, 2.0)])
+def test_connecting_times_out_within_five_seconds(timeout: float, connect: float) -> None:
+    provider = AnthropicProvider(model="m", timeout=timeout)
+    client_timeout = provider._client.timeout  # pyright: ignore[reportPrivateUsage]
+    assert client_timeout.connect == connect
+    assert client_timeout.read == timeout
 
 
 async def test_no_key_sends_no_key_header() -> None:
@@ -144,6 +198,9 @@ async def test_ready_fetches_the_bound_models_record() -> None:
             ProviderAuthentication,
         ),
         (200, ["not", "an", "object"], ProviderInvalidResponse),
+        (200, {}, ProviderInvalidResponse),
+        (200, {"type": "error", "error": {"type": "api_error", "message": "x"}}, ProviderInvalidResponse),
+        (200, {"type": "model", "id": ""}, ProviderInvalidResponse),
     ],
 )
 async def test_ready_maps_a_failure(status: int, body: Any, error: type[Exception]) -> None:
@@ -151,6 +208,14 @@ async def test_ready_maps_a_failure(status: int, body: Any, error: type[Exceptio
     try:
         with pytest.raises(error):
             await provider.ready()
+    finally:
+        await provider.aclose()
+
+
+async def test_ready_accepts_an_alias_resolved_to_its_full_id() -> None:
+    provider = _provider([], body={"type": "model", "id": "claude-test-20260101"})
+    try:
+        await provider.ready()
     finally:
         await provider.aclose()
 
@@ -231,7 +296,7 @@ async def test_a_config_without_max_tokens_is_rejected_before_sending() -> None:
     assert requests == []
 
 
-async def test_an_unsigned_thinking_block_goes_out_without_a_signature_key() -> None:
+async def test_an_unsigned_thinking_block_from_another_provider_is_stripped() -> None:
     requests: list[httpx.Request] = []
     history = [
         UserMessage(content="q"),
@@ -239,7 +304,19 @@ async def test_an_unsigned_thinking_block_goes_out_without_a_signature_key() -> 
         UserMessage(content="r"),
     ]
     await _complete(_provider(requests), history)
-    assert _sent(requests)["messages"][1]["content"][0] == {"type": "thinking", "thinking": "hmm"}
+    assert _sent(requests)["messages"][1]["content"] == [{"type": "text", "text": "A."}]
+
+
+async def test_a_message_of_only_unsigned_thinking_is_rejected_before_sending() -> None:
+    requests: list[httpx.Request] = []
+    history = [
+        UserMessage(content="q"),
+        AssistantMessage(content=[ThinkingBlock(text="hmm")]),
+        UserMessage(content="r"),
+    ]
+    with pytest.raises(ProviderInvalidRequest, match="assistant message"):
+        await _complete(_provider(requests), history)
+    assert requests == []
 
 
 @pytest.mark.parametrize(
