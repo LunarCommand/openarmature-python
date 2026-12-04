@@ -2,8 +2,8 @@
 
 Fixtures 033 to 039, 042, 055, 070, 078, 079, 086, 096, 102 and 106 cover the
 request, response and error tables. These cover construction, the key
-handling, ready(), the structured-output rejection, and the edge rows the
-fixtures leave out.
+handling, ready(), and the edge rows the fixtures leave out. Structured output
+is in test_anthropic_structured_output.py.
 """
 
 from __future__ import annotations
@@ -258,18 +258,6 @@ async def test_ready_accepts_an_alias_resolved_to_its_full_id() -> None:
         await provider.ready()
     finally:
         await provider.aclose()
-
-
-# ---------------------------------------------------------------------------
-# Structured output is rejected before sending
-# ---------------------------------------------------------------------------
-
-
-async def test_a_response_schema_is_rejected_before_sending() -> None:
-    requests: list[httpx.Request] = []
-    with pytest.raises(ProviderInvalidRequest, match="response_schema"):
-        await _complete(_provider(requests), [UserMessage(content="hi")], response_schema={"type": "object"})
-    assert requests == []
 
 
 # ---------------------------------------------------------------------------

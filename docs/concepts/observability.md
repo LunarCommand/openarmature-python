@@ -641,7 +641,7 @@ correlation:
 | `openarmature.langfuse.payload_suppressed` | `WARNING` | OA cannot establish the Langfuse client's provider binding and suppresses every harvested-payload channel |
 | `openarmature.langfuse.shared_provider_accepted` | `WARNING` | You accepted a shared provider and OA proceeded onto it |
 | `openarmature.langfuse.shared_provider_no_payload` | `INFO` | OA's client is on a provider it did not isolate, but no payload channel is live, so nothing is exported to it |
-| `openarmature.structured_output.schema_not_honored` | `WARNING` | A `strict: true` structured-output attempt finished normally with content that is not a JSON object, so the schema did not bind ([details](llms.md#strict-mode)) |
+| `openarmature.structured_output.schema_not_honored` | `WARNING` | A structured-output attempt on OpenAI's `strict: true` path or Anthropic's native path finished normally with content that is not a JSON object, so the schema did not bind ([details](llms.md#strict-mode)) |
 | `openarmature.token_budget.exceeded` | `WARNING` | An active prompt's token budget was exceeded |
 
   The no-payload one is `INFO` because nothing is leaking on that arm: it
@@ -717,9 +717,11 @@ identity from `with_active_prompt(...)`, error category on failure, and
 counter). Set unconditionally whenever the LLM span itself emits.
 A call with a `response_schema` also carries
 `openarmature.llm.structured_output.path`, the way its request asked
-for structured output: `native` when OpenAI's `strict: true` constrained
-decoding, `native_unenforced` when the schema went out with
-`strict: false`, and `prompt_augmentation` on the
+for structured output: `native` when the schema constrained decoding
+(OpenAI's `strict: true`, or Anthropic's `output_config.format`),
+`native_unenforced` when OpenAI sent the schema with `strict: false`,
+`tool_coercion` on Anthropic's synthetic-tool fallback, and
+`prompt_augmentation` on the
 [schema-directive fallback](llms.md#wire-paths-native-and-fallback).
 
 **`gen_ai.*` (OpenTelemetry GenAI semantic conventions, default on).**
@@ -1098,7 +1100,8 @@ attempt's request, with its reask turns and any `per_attempt_override`
 merged in. On the schema-directive fallback `input_messages` includes
 the directive, and a call rejected before sending carries the caller's
 messages. `structured_output_path` names the path that request took
-(`"native"`, `"native_unenforced"` or `"prompt_augmentation"`), and is
+(`"native"`, `"native_unenforced"`, `"tool_coercion"` or
+`"prompt_augmentation"`), and is
 `None` when no `response_schema` was supplied or nothing was sent.
 
 A custom `Provider` that wants observers to see the same events

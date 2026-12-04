@@ -7,12 +7,14 @@ These helpers are capability-agnostic: any fixture format that uses
 introspection) can drive into the same helpers.
 
 The ``"<any-string>"`` value in an expected string slot matches any
-non-empty string.
+non-empty string, and a ``"<tool_name_X>"`` binding token matches any present
+value that every other occurrence of the same token shares.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Mapping
 from typing import Any, cast
 
@@ -23,6 +25,15 @@ from .mock_messages import FixtureSchemaInvalid
 # conformance-adapter §5.10 (proposal 0127): `<any-string>` matches a present,
 # non-empty string. It replaces the retired `"*"` wildcard.
 ANY_STRING = "<any-string>"
+
+# conformance-adapter §5.10 binding tokens, as the llm-provider suite defines
+# them (fixture 001's header): `<tool_name_X>` names a value the implementation
+# chooses, and every occurrence of one token in a case holds the same value.
+_BINDING_TOKEN = re.compile(r"<tool_name_[A-Za-z0-9_]+>")
+
+# The values a case's binding tokens took, keyed by token. One mapping serves a
+# whole case.
+Bindings = dict[str, Any]
 
 
 def request_body(captured: httpx.Request) -> dict[str, Any]:
@@ -38,6 +49,7 @@ def match_wire_body(
     expected: Any,
     *,
     path: str = "$",
+    bindings: Bindings | None = None,
 ) -> None:
     """Recursive deep-equal between an actual wire-body value and an
     expected shape. ``"<any-string>"`` in the expected value matches any
@@ -45,10 +57,15 @@ def match_wire_body(
     ``expected`` are NOT allowed; :func:`match_wire_includes` is the
     named-keys form.
 
+    ``bindings`` holds the values the case's binding tokens took so far; pass
+    one mapping for every assertion in a case.
+
     Raises :class:`AssertionError` with a JSON-pointer-style path on
     mismatch.
     """
-    if _matches_any_string(actual, expected, path):
+    if bindings is None:
+        bindings = {}
+    if _matches_any_string(actual, expected, path) or _matches_binding(actual, expected, path, bindings):
         return
 
     if isinstance(expected, Mapping):
@@ -62,7 +79,7 @@ def match_wire_body(
         for key, exp_v in expected_map.items():
             if key not in actual_map:
                 raise AssertionError(f"wire mismatch at {path}: missing key {key!r}")
-            match_wire_body(actual_map[key], exp_v, path=f"{path}.{key}")
+            match_wire_body(actual_map[key], exp_v, path=f"{path}.{key}", bindings=bindings)
         return
 
     if isinstance(expected, list):
@@ -76,7 +93,7 @@ def match_wire_body(
                 f"(actual={len(actual_list)}, expected={len(expected_list)})"
             )
         for idx, (a, e) in enumerate(zip(actual_list, expected_list, strict=True)):
-            match_wire_body(a, e, path=f"{path}[{idx}]")
+            match_wire_body(a, e, path=f"{path}[{idx}]", bindings=bindings)
         return
 
     if actual != expected:
@@ -91,12 +108,33 @@ def _matches_any_string(actual: Any, expected: Any, path: str) -> bool:
     return True
 
 
+# conformance-adapter §5.10: a token matches only a present, non-null value, and
+# a repeated token also asserts equality. A case passes if some assignment makes
+# every assertion hold; the wire bodies hold no unordered or existence list, so
+# the first occurrence fixes the only assignment there is.
+def _matches_binding(actual: Any, expected: Any, path: str, bindings: Bindings) -> bool:
+    if not (isinstance(expected, str) and _BINDING_TOKEN.fullmatch(expected)):
+        return False
+    if actual is None:
+        raise AssertionError(f"wire mismatch at {path}: {expected} needs a non-null value")
+    if expected not in bindings:
+        bindings[expected] = actual
+    elif bindings[expected] != actual:
+        raise AssertionError(
+            f"wire mismatch at {path}: {expected} is {actual!r} here and "
+            f"{bindings[expected]!r} where it first occurred"
+        )
+    return True
+
+
 # conformance-adapter §8.4 (proposal 0127 §1.3): the wire copies of a value the
 # case supplies stay exact inside an includes body, so a schema the mapping
 # rewrote cannot pass by matching only the keys the fixture names.
 _EXACT_INCLUDES_PATHS = (
     ("response_format", "json_schema", "schema"),
+    ("output_config", "format", "schema"),
     ("tools", "*", "function", "parameters"),
+    ("tools", "*", "input_schema"),
 )
 
 
@@ -107,13 +145,22 @@ def _is_exact_position(keys: tuple[str, ...]) -> bool:
     return False
 
 
-def match_wire_includes(actual: Any, expected: Any) -> None:
+def match_wire_includes(actual: Any, expected: Any, *, bindings: Bindings | None = None) -> None:
     """Match a wire body by the keys ``expected`` names.
 
     The wire copy of a response schema or a tool's parameter schema compares
-    exactly; everything else follows :func:`match_by_named_keys`.
+    exactly; everything else follows :func:`match_by_named_keys`. ``bindings``
+    is as for :func:`match_wire_body`.
     """
-    _match_named(actual, expected, path="$", keys=(), exact=_is_exact_position, label="wire")
+    _match_named(
+        actual,
+        expected,
+        path="$",
+        keys=(),
+        exact=_is_exact_position,
+        label="wire",
+        bindings={} if bindings is None else bindings,
+    )
 
 
 def match_by_named_keys(actual: Any, expected: Any, *, label: str = "value") -> None:
@@ -125,7 +172,7 @@ def match_by_named_keys(actual: Any, expected: Any, *, label: str = "value") -> 
     list compares complete and in order, and ``"<any-string>"`` matches any
     non-empty string.
     """
-    _match_named(actual, expected, path="$", keys=(), exact=lambda _keys: False, label=label)
+    _match_named(actual, expected, path="$", keys=(), exact=lambda _keys: False, label=label, bindings={})
 
 
 def _match_named(
@@ -136,11 +183,12 @@ def _match_named(
     keys: tuple[str, ...],
     exact: Callable[[tuple[str, ...]], bool],
     label: str,
+    bindings: Bindings,
 ) -> None:
     if keys and exact(keys):
-        match_wire_body(actual, expected, path=path)
+        match_wire_body(actual, expected, path=path, bindings=bindings)
         return
-    if _matches_any_string(actual, expected, path):
+    if _matches_any_string(actual, expected, path) or _matches_binding(actual, expected, path, bindings):
         return
     if isinstance(expected, Mapping):
         if not isinstance(actual, Mapping):
@@ -164,7 +212,13 @@ def _match_named(
             if key not in actual_map:
                 raise AssertionError(f"{label} mismatch at {path}: missing key {key!r}")
             _match_named(
-                actual_map[key], exp_v, path=f"{path}.{key}", keys=(*keys, key), exact=exact, label=label
+                actual_map[key],
+                exp_v,
+                path=f"{path}.{key}",
+                keys=(*keys, key),
+                exact=exact,
+                label=label,
+                bindings=bindings,
             )
         return
     if isinstance(expected, list):
@@ -178,7 +232,15 @@ def _match_named(
                 f"(actual={len(actual_list)}, expected={len(expected_list)})"
             )
         for idx, (a, e) in enumerate(zip(actual_list, expected_list, strict=True)):
-            _match_named(a, e, path=f"{path}[{idx}]", keys=(*keys, "*"), exact=exact, label=label)
+            _match_named(
+                a,
+                e,
+                path=f"{path}[{idx}]",
+                keys=(*keys, "*"),
+                exact=exact,
+                label=label,
+                bindings=bindings,
+            )
         return
     if actual != expected:
         raise AssertionError(f"{label} mismatch at {path}: actual={actual!r}, expected={expected!r}")

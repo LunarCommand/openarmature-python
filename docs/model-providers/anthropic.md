@@ -95,7 +95,8 @@ The other modes and `ForceTool` map directly. Several current models,
 Claude Opus 5.5 and Claude Sonnet 5.5 among them, reject forced tool use
 (`"required"` or `ForceTool`) with a 400, which surfaces as
 `ProviderInvalidRequest`; use `"auto"` and name the tool in the prompt
-instead.
+instead. The same applies to the `"tool_coercion"` structured-output
+path below, which forces a tool.
 
 **Images** go out as `url` or `base64` sources. The `detail` hint has
 no Anthropic form and is dropped.
@@ -143,12 +144,111 @@ keys the provider builds itself are reserved: `model`, `messages`,
 value for a reserved key raises `ProviderInvalidRequest`, unless it
 matches what the provider sends, in which case it is ignored. A
 `stop_sequences` extra is merged with `RuntimeConfig.stop_sequences`.
+How an `output_config` extra combines with structured output is covered
+in the next section.
+
+## Structured output
+
+`complete(response_schema=...)` works as it does on every provider:
+`Response.parsed` holds the validated value, and a reply that does not
+parse or validate raises `StructuredOutputInvalid`. See
+[Structured output](index.md#structured-output) for the two schema
+forms.
+
+```python
+from pydantic import BaseModel, ConfigDict
+
+from openarmature.llm import AnthropicProvider, RuntimeConfig, UserMessage
+
+
+class Crater(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    diameter_km: float
+
+
+async def describe_crater(provider: AnthropicProvider) -> Crater:
+    response = await provider.complete(
+        [UserMessage(content="Name one large crater on the Moon and its diameter.")],
+        config=RuntimeConfig(max_tokens=1024),
+        response_schema=Crater,
+    )
+    assert isinstance(response.parsed, Crater)
+    return response.parsed
+```
+
+The provider sends your schema unchanged, and Anthropic accepts only
+some schemas. It requires every object to set
+`additionalProperties: false`, which a Pydantic model does with
+`extra="forbid"`, so give that to each model in the schema, nested ones
+included. A schema Anthropic does not accept raises
+`ProviderInvalidRequest` with Anthropic's reason.
+
+The provider asks for structured output in one of three ways, set by
+the `structured_output` constructor argument:
+
+- **`"native"`**, the default, sends the schema as the request's
+  `output_config.format`. Anthropic constrains the reply to the schema.
+  Use it on any current Claude model.
+- **`"tool_coercion"`** is for older models without
+  `output_config.format`. The request carries one tool, named
+  `structured_output`, whose input schema is your schema, and forces the
+  model to call it. `Response.parsed` comes from that tool's input
+  alone, and a reply that does not call the tool raises
+  `StructuredOutputInvalid`. The reply reports the tool's input as its
+  text, as JSON, so the message has no tool call and the reply can go
+  back into the conversation without a tool result. A reply that ends
+  normally has `finish_reason` `"stop"`. A call that passes a non-empty
+  `tools` list or any `tool_choice` takes `"prompt_augmentation"`
+  instead, so your tools are never replaced. Anthropic does not allow a
+  forced tool together with extended thinking, so the API rejects a
+  call on this path that turns `thinking` on through `extras`.
+- **`"prompt_augmentation"`** adds a directive holding the schema to
+  the `system` prompt, and asks for nothing on the wire. Your message
+  list is not changed.
+
+The `structured_output` property returns the configured value. Each
+call reports the one it took as `structured_output_path` on its typed
+LLM event and as `openarmature.llm.structured_output.path` on its span.
+
+Even on the native path a reply can miss the schema. A refusal
+(`finish_reason` `"content_filter"`), a reply cut off at `max_tokens`
+(`"length"`), and a string `enum` value in the wrong case (`"stop"`)
+usually fail to parse or validate, and then raise
+`StructuredOutputInvalid`, with the reply's text on `output_content`
+and its `finish_reason` beside it. The provider never repairs such a
+reply. The check is the schema, not the finish reason: on the native
+and prompt-augmentation paths a cut-off or refused reply whose text
+still validates is returned, with its `finish_reason` on the
+`Response`. On `"tool_coercion"` a refused or cut-off reply
+raises without being validated, since a tool call cut off at
+`max_tokens` comes back with an empty input that a lenient schema would
+accept. A native-path reply that ends normally but is not
+a JSON object at all also logs the
+`openarmature.structured_output.schema_not_honored` warning, as on
+OpenAI's strict path. A reask, set with `LlmRetryConfig(reask=...)`,
+works on all three paths; on `"tool_coercion"` the failed tool input
+goes back as the assistant's text.
+
+On the native path the provider builds `output_config.format`, but
+`output_config` has other members, such as `effort`. An
+`output_config` extra merges its other members into the one the
+provider sends:
+
+```python
+from openarmature.llm import RuntimeConfig
+
+config = RuntimeConfig(max_tokens=1024, extras={"output_config": {"effort": "low"}})
+```
+
+An extra that sets `format` to anything other than what the provider
+builds raises `ProviderInvalidRequest`. On a call without a
+`response_schema`, or on the other two paths, an `output_config` extra
+is sent as written.
 
 ## Not supported yet
 
-- **Structured output.** `complete(response_schema=...)` raises
-  `ProviderInvalidRequest` before sending. Ask for JSON in the prompt
-  and parse the reply's text yourself in the meantime.
 - **Streaming.** Calls are atomic.
 - **`disable_parallel_tool_use` and `is_error`.** The first belongs
   inside the request's `tool_choice`, which is reserved, and the second

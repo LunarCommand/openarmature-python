@@ -1,7 +1,6 @@
 # Spec: realizes llm-provider §8.2 (Anthropic Messages mapping): §8.2.1 request,
-# §8.2.1.1 content blocks, §8.2.1.2 the tool-role collapse, §8.2.2 response and
-# §8.2.3 errors. §8.2.5 structured output is not realized yet; a call with a
-# response_schema is rejected before sending.
+# §8.2.1.1 content blocks, §8.2.1.2 the tool-role collapse, §8.2.2 response,
+# §8.2.3 errors, and §8.2.5 structured output with both §8.2.5.1 fallbacks.
 
 """Anthropic Messages API provider.
 
@@ -17,13 +16,22 @@ string. A response cut short with nothing left has ``""`` as its content.
 
 ``RuntimeConfig.max_tokens`` is required on every call. ``seed``,
 ``frequency_penalty`` and ``presence_penalty`` are rejected, since the Messages
-API has no such parameters. ``response_schema`` is not supported yet.
+API has no such parameters.
+
+A call with ``response_schema`` gets structured output in one of three ways,
+chosen by the ``structured_output`` constructor argument. ``"native"`` sends the
+schema as ``output_config.format``. ``"tool_coercion"`` forces a synthetic tool
+whose input schema is the response schema, and reports the tool's input as the
+reply's text. ``"prompt_augmentation"`` adds the schema to the ``system``
+prompt. The typed LLM events report which one a call used as
+``structured_output_path``.
 """
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -41,6 +49,7 @@ from ..errors import (
     ProviderRateLimit,
     ProviderUnavailable,
     ProviderUnsupportedContentBlock,
+    StructuredOutputInvalid,
 )
 from ..messages import (
     AssistantMessage,
@@ -58,14 +67,30 @@ from ..messages import (
     ToolChoice,
     ToolMessage,
     UserMessage,
+    _assistant_text,
 )
-from ..response import FinishReason, Response, RuntimeConfig, Usage, empty_content_problem
+from ..response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage, empty_content_problem
 from ._base import _ProviderBase, _StructuredPlan
-from ._common import _canonicalize_dict_keys, parse_retry_after
+from ._common import (
+    _augment_messages_with_schema_directive,
+    _canonicalize_dict_keys,
+    _parse_and_validate,
+    parse_retry_after,
+)
 from .openai import _extract_rejected_block_type
 
 _DEFAULT_BASE_URL = "https://api.anthropic.com"
 _DEFAULT_API_VERSION = "2023-06-01"
+
+# Each value is also the structured_output_path a call on it reports
+# (graph-engine §6), so the body, the parser and the event read one value.
+_StructuredOutputPath = Literal["native", "tool_coercion", "prompt_augmentation"]
+_STRUCTURED_OUTPUT_PATHS: frozenset[str] = frozenset(get_args(_StructuredOutputPath))
+
+# §8.2.5.1 tool-call coercion. The synthetic tool is added only to a call with
+# no tools of its own, so its name cannot collide with a caller's.
+_SYNTHETIC_TOOL_NAME = "structured_output"
+_SYNTHETIC_TOOL_DESCRIPTION = "Return the response as this tool's input, matching its input schema."
 
 # §8.2.1 managed wire fields (§6 Managed-field collision, proposals 0105 +
 # 0108). The structural keys are managed on every call, as §8.1 manages its own;
@@ -73,6 +98,8 @@ _DEFAULT_API_VERSION = "2023-06-01"
 # `stream` is managed on every call because every call fixes a stream mode, and
 # this mapping only sends atomic calls, so its managed value is false. The
 # declared realizations are managed only while set; `stop_sequences` merges.
+# `output_config` is managed member-wise on the native structured-output path,
+# by _merge_output_config, rather than through these arms.
 _ANTHROPIC_MANAGED_ARMS: dict[str, ManagedArm] = {
     "model": "reject",
     "messages": "reject",
@@ -138,6 +165,14 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         timeout: Seconds before a request times out. Long ``max_tokens``
             or extended-thinking replies can take minutes. Connecting
             times out sooner, after at most 5 seconds.
+        structured_output: How a call with ``response_schema`` gets
+            structured output. ``"native"`` sends the schema as
+            ``output_config.format``, for models that support it.
+            ``"tool_coercion"`` forces a synthetic tool whose input schema
+            is the response schema, for older models; a call that passes a
+            non-empty ``tools`` list or any ``tool_choice`` uses
+            ``"prompt_augmentation"`` instead. ``"prompt_augmentation"``
+            adds the schema to the ``system`` prompt.
         genai_system: The provider name on the typed events and spans.
         populate_caller_metadata: Whether the typed events carry the
             invocation's caller metadata.
@@ -155,9 +190,17 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         api_version: str = _DEFAULT_API_VERSION,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 600.0,
+        structured_output: _StructuredOutputPath = "native",
         genai_system: str = "anthropic",
         populate_caller_metadata: bool = True,
     ) -> None:
+        # The Literal is not enforced at runtime, and an unknown value would
+        # otherwise fall through to the free-form wire shape unnoticed.
+        if structured_output not in _STRUCTURED_OUTPUT_PATHS:
+            raise ValueError(
+                f"structured_output must be one of {sorted(_STRUCTURED_OUTPUT_PATHS)} "
+                f"(got {structured_output!r})"
+            )
         if api_key is not None and not isinstance(api_key, SecretStr):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("api_key must be a pydantic SecretStr; wrap the key with SecretStr(...)")
         # httpx echoes a header value it rejects in the error message, so a
@@ -169,6 +212,7 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             )
         self.base_url = _validate_base_url(base_url)
         self.model = model
+        self._structured_output: _StructuredOutputPath = structured_output
         self._genai_system = genai_system
         self._populate_caller_metadata = populate_caller_metadata
         self._client: httpx.AsyncClient = httpx.AsyncClient(
@@ -178,6 +222,15 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             transport=transport,
             timeout=httpx.Timeout(timeout, connect=min(timeout, 5.0)),
         )
+
+    @property
+    def structured_output(self) -> _StructuredOutputPath:
+        """How a call with ``response_schema`` gets structured output:
+        ``"native"``, ``"tool_coercion"`` or ``"prompt_augmentation"``. A
+        ``"tool_coercion"`` provider uses ``"prompt_augmentation"`` for a
+        call that passes a non-empty ``tools`` list or any ``tool_choice``.
+        """
+        return self._structured_output
 
     async def ready(self) -> None:
         """Check that the API is reachable, the key is accepted and the
@@ -220,12 +273,19 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         tools: Sequence[Tool] | None,
         tool_choice: ToolChoice | None,
     ) -> _StructuredPlan:
-        if schema_dict is not None:
-            raise ProviderInvalidRequest(
-                "AnthropicProvider does not support response_schema yet; "
-                "parse the reply's text yourself, or use another provider for structured output"
-            )
-        return _StructuredPlan(messages=messages, path=None)
+        if schema_dict is None:
+            return _StructuredPlan(messages=messages, path=None)
+        path = self._structured_output
+        # §8.2.5.1: coercion is unavailable when the caller supplies tools. A
+        # tool_choice of the caller's own is overridden by the forced synthetic
+        # tool too, so it rules coercion out the same way.
+        if path == "tool_coercion" and (tools or tool_choice is not None):
+            path = "prompt_augmentation"
+        if path == "prompt_augmentation":
+            # §8.2.5.1: the caller's messages are left unchanged; the helper
+            # returns a copy, and the directive reaches the `system` field.
+            messages = _augment_messages_with_schema_directive(messages, schema_dict)
+        return _StructuredPlan(messages=messages, path=path)
 
     def _stop_sequence_sent(self, body: Mapping[str, Any]) -> bool:
         stop = body.get("stop_sequences")
@@ -272,12 +332,31 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             body["top_p"] = config.top_p
         if config.stop_sequences is not None:
             body["stop_sequences"] = config.stop_sequences
+        path = _structured_path(plan, schema_dict)
+        if path == "native":
+            # §8.2.5: the schema goes verbatim, and the GA field needs no beta header.
+            body["output_config"] = {"format": {"type": "json_schema", "schema": schema_dict}}
+        elif path == "tool_coercion":
+            # §8.2.5.1: the plan takes this path only for a call with no tools
+            # and no tool_choice of its own, so nothing of the caller's is replaced.
+            body["tools"] = [
+                {
+                    "name": _SYNTHETIC_TOOL_NAME,
+                    "description": _SYNTHETIC_TOOL_DESCRIPTION,
+                    "input_schema": schema_dict,
+                }
+            ]
+            body["tool_choice"] = {"type": "tool", "name": _SYNTHETIC_TOOL_NAME}
         if config.extras:
             extras = {k: _canonicalize_dict_keys(v) for k, v in config.extras.items()}
             # §8.2.1: stop_sequences is array-only, so a string extra is
             # malformed and, as for any merge-managed field, treated as absent.
             if "stop_sequences" in body and isinstance(extras.get("stop_sequences"), str):
                 del extras["stop_sequences"]
+            if "output_config" in body and "output_config" in extras:
+                body["output_config"] = _merge_output_config(
+                    body["output_config"], extras.pop("output_config")
+                )
             managed: dict[str, ManagedArm] = {
                 key: arm
                 for key, arm in _ANTHROPIC_MANAGED_ARMS.items()
@@ -313,14 +392,28 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         content_raw = payload.get("content")
         if not isinstance(content_raw, list):
             raise ProviderInvalidResponse("response has no content array")
+        content = cast("list[Any]", content_raw)
+        path = _structured_path(plan, schema_dict)
+        synthetic_inputs: list[str] = []
+        if path == "tool_coercion":
+            content, synthetic_inputs = _synthetic_tool_use_as_text(content)
         try:
-            message = _wire_to_assistant_message(
-                cast("list[Any]", content_raw), lenient_args=finish_reason == "error"
-            )
+            message = _wire_to_assistant_message(content, lenient_args=finish_reason == "error")
         except ProviderInvalidResponse:
             raise
         except (ValidationError, ValueError, TypeError) as exc:
             raise ProviderInvalidResponse(f"could not parse assistant message: {exc}") from exc
+        if path == "tool_coercion":
+            if message.tool_calls:
+                names = ", ".join(repr(call.name) for call in message.tool_calls)
+                raise ProviderInvalidResponse(
+                    f"the reply holds tool calls ({names}) that the tool_coercion path cannot read "
+                    f"as structured output; the request offered only the {_SYNTHETIC_TOOL_NAME!r} tool"
+                )
+            if finish_reason == "tool_calls":
+                # The forced synthetic tool ended the turn, and its input is now
+                # the reply's text, so the turn reads as one that ended normally.
+                finish_reason = "stop"
         problem = empty_content_problem(message, finish_reason)
         if problem is not None:
             raise ProviderInvalidResponse(problem)
@@ -339,15 +432,35 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         else:
             usage = Usage(prompt_tokens=None, completion_tokens=None, total_tokens=None)
 
-        response_id = payload.get("id")
-        response_model = payload.get("model")
+        response_id_raw = payload.get("id")
+        response_id = response_id_raw if isinstance(response_id_raw, str) else None
+        response_model_raw = payload.get("model")
+        response_model = response_model_raw if isinstance(response_model_raw, str) else None
+
+        # §8.2.5: a refusal, a max_tokens cut or a wrong enum capitalization is
+        # surfaced with its finish_reason, never coerced. A reply that calls one
+        # of the caller's tools carries no structured content.
+        parsed: ParsedValue = None
+        try:
+            if path == "tool_coercion" and schema_dict is not None:
+                parsed = _parse_coerced(synthetic_inputs, message, finish_reason, schema_dict, schema_class)
+            elif schema_dict is not None and finish_reason != "tool_calls":
+                parsed = _parse_and_validate(_assistant_text(message.content), schema_dict, schema_class)
+        except StructuredOutputInvalid as exc:
+            exc.finish_reason = finish_reason
+            exc.usage = usage
+            exc.response_id = response_id
+            exc.response_model = response_model
+            raise
+
         return Response(
             message=message,
             finish_reason=finish_reason,
             usage=usage,
             raw=payload,
-            response_id=response_id if isinstance(response_id, str) else None,
-            response_model=response_model if isinstance(response_model, str) else None,
+            parsed=parsed,
+            response_id=response_id,
+            response_model=response_model,
         )
 
 
@@ -462,6 +575,38 @@ def _tool_choice_to_wire(tool_choice: ToolChoice) -> dict[str, Any]:
     return {"type": "any" if tool_choice == "required" else tool_choice}
 
 
+def _structured_path(plan: _StructuredPlan | None, schema_dict: dict[str, Any] | None) -> str | None:
+    if schema_dict is None:
+        return None
+    return plan.path if plan is not None else "native"
+
+
+# §6 managed-field collision. The native path builds only output_config's
+# `format` member, so the other members of an extras output_config, such as
+# `effort`, merge in. An extras `format` equal to the mapping's is a no-op and a
+# different one is rejected, as for any non-additive managed value. No
+# RuntimeConfig field realizes output_config, so the per-attempt collision hint,
+# which names one, does not apply.
+#
+# Off the native path the mapping builds no output_config and an extras one goes
+# out as written. §8.2.5's "the request MUST NOT include output_config" for a
+# call without response_schema is read as binding what the mapping adds, not a
+# caller's extras: `effort` rides on output_config on any call.
+def _merge_output_config(managed: dict[str, Any], extra: Any) -> dict[str, Any]:
+    if not isinstance(extra, dict):
+        raise ProviderInvalidRequest(
+            "extras key 'output_config' is not an object, so it cannot merge with the "
+            "output_config the mapping builds for response_schema"
+        )
+    extra_map = cast("dict[str, Any]", extra)
+    if "format" in extra_map and extra_map["format"] != managed["format"]:
+        raise ProviderInvalidRequest(
+            "extras key 'output_config' sets a format that conflicts with the one the mapping "
+            "builds from response_schema; a managed field cannot be overridden via extras"
+        )
+    return {**extra_map, **managed}
+
+
 # ---------------------------------------------------------------------------
 # Response helpers
 # ---------------------------------------------------------------------------
@@ -499,6 +644,78 @@ def _wire_to_assistant_message(content: list[Any], *, lenient_args: bool) -> Ass
         elif kind == "tool_use":
             tool_calls.append(_wire_to_tool_call(entry, lenient_args=lenient_args))
     return AssistantMessage(content=blocks or "", tool_calls=tool_calls or None)
+
+
+# §8.2.5.1: the synthetic tool's input becomes the reply's text, as JSON, so a
+# failure carries it as output_content for the event and for a reask. Returns the
+# rewritten content and each synthetic input's JSON. `raw` keeps the entry as
+# sent. An entry with no input is left for the tool_use checks to report.
+def _synthetic_tool_use_as_text(content: list[Any]) -> tuple[list[Any], list[str]]:
+    out: list[Any] = []
+    inputs: list[str] = []
+    for raw in content:
+        entry = cast("dict[str, Any]", raw) if isinstance(raw, dict) else None
+        if (
+            entry is not None
+            and entry.get("type") == "tool_use"
+            and entry.get("name") == _SYNTHETIC_TOOL_NAME
+            and "input" in entry
+        ):
+            try:
+                text = json.dumps(entry["input"], ensure_ascii=False, separators=(",", ":"))
+            except RecursionError as exc:
+                # The decoder allows deeper nesting than the encoder can rewrite.
+                raise ProviderInvalidResponse(
+                    f"the {_SYNTHETIC_TOOL_NAME!r} tool input is nested too deeply to read"
+                ) from exc
+            out.append({"type": "text", "text": text})
+            inputs.append(text)
+        else:
+            out.append(raw)
+    return out, inputs
+
+
+# §8.2.5.1: Response.parsed comes from the synthetic tool's input alone, so text
+# beside the call is not part of the value, and a reply without the call has
+# none. §8.2.5: a cut or refused reply is surfaced, never validated into a value;
+# a tool call cut off at max_tokens comes back with an empty input, which a
+# schema with no required properties would accept. §7: output_content is the
+# whole mapped message, text beside the call included, so a failure carries it
+# rather than the input alone.
+def _parse_coerced(
+    synthetic_inputs: list[str],
+    message: AssistantMessage,
+    finish_reason: FinishReason,
+    schema_dict: dict[str, Any],
+    schema_class: type[BaseModel] | None,
+) -> ParsedValue:
+    output_content = _assistant_text(message.content)
+    if finish_reason == "length":
+        raise StructuredOutputInvalid(
+            "response was cut off before the structured output was complete",
+            response_schema=schema_dict,
+            output_content=output_content,
+            error_message="the reply stopped at max_tokens, so its structured output may be partial",
+        )
+    if finish_reason == "content_filter":
+        raise StructuredOutputInvalid(
+            "response was refused",
+            response_schema=schema_dict,
+            output_content=output_content,
+            error_message="the model refused, so the reply may not follow the schema",
+        )
+    if not synthetic_inputs:
+        raise StructuredOutputInvalid(
+            f"response has no {_SYNTHETIC_TOOL_NAME!r} tool call",
+            response_schema=schema_dict,
+            output_content=output_content,
+            error_message=f"the reply did not call the {_SYNTHETIC_TOOL_NAME} tool, so it has no input",
+        )
+    try:
+        return _parse_and_validate("".join(synthetic_inputs), schema_dict, schema_class)
+    except StructuredOutputInvalid as exc:
+        exc.output_content = output_content
+        raise
 
 
 def _wire_to_tool_call(entry: dict[str, Any], *, lenient_args: bool) -> ToolCall:
