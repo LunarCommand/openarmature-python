@@ -642,7 +642,7 @@ correlation:
 | `openarmature.langfuse.shared_provider_accepted` | `WARNING` | You accepted a shared provider and OA proceeded onto it |
 | `openarmature.langfuse.shared_provider_no_payload` | `INFO` | OA's client is on a provider it did not isolate, but no payload channel is live, so nothing is exported to it |
 | `openarmature.structured_output.schema_not_honored` | `WARNING` | A structured-output attempt on OpenAI's `strict: true` path or Anthropic's native path finished normally with content that is not a JSON object, so the schema did not bind ([details](llms.md#strict-mode)) |
-| `openarmature.token_budget.exceeded` | `WARNING` | An active prompt's token budget was exceeded |
+| `openarmature.token_budget.exceeded` | `WARNING` | A call exceeded its active prompt's token budget. It is logged once per call, from the usage of the call's last attempt |
 
   The no-payload one is `INFO` because nothing is leaking on that arm: it
   tells you the binding is latent, not that anything went wrong. Filter at

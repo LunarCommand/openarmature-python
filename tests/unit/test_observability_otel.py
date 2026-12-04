@@ -1250,6 +1250,32 @@ _TB_EXCEEDED = "openarmature.gen_ai.client.token_budget.exceeded"
 _TB_UTILIZATION = "openarmature.gen_ai.client.token_budget.utilization"
 
 
+def _call_events(*attempts: Any) -> list[Any]:
+    """Return one call's attempt events followed by the terminal event the
+    provider dispatches after them, built from the last attempt."""
+    from tests._helpers.typed_event import make_failed_event, make_typed_event
+
+    last = attempts[-1]
+    shared: dict[str, Any] = {
+        "provider": last.provider,
+        "model": last.model,
+        "active_prompt": last.active_prompt,
+        "usage": last.usage,
+        "token_budget": last.token_budget,
+        "finish_reason": last.finish_reason,
+    }
+    if last.error_category is None:
+        terminal: Any = make_typed_event(**shared)
+    else:
+        terminal = make_failed_event(
+            **shared,
+            error_category=last.error_category,
+            error_type=last.error_type,
+            error_message=last.error_message or "failed",
+        )
+    return [*attempts, terminal]
+
+
 async def test_token_budget_input_exceeded_span_and_metrics() -> None:
     # §5.5.15 / §11.2 (mirrors fixture 126): input_max_tokens 10 vs prompt 20 ->
     # exceeded. The span carries the declared input bound + exceeded=true (no
@@ -1265,7 +1291,7 @@ async def test_token_budget_input_exceeded_span_and_metrics() -> None:
         usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
         token_budget=TokenBudget(input_max_tokens=10),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.input_max_tokens") == 10
@@ -1297,7 +1323,7 @@ async def test_token_budget_total_exceeded_kind_total() -> None:
         usage=Usage(prompt_tokens=40, completion_tokens=10, total_tokens=50),
         token_budget=TokenBudget(total_max_tokens=25),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.total_max_tokens") == 25
@@ -1326,7 +1352,7 @@ async def test_token_budget_under_budget_records_utilization_only() -> None:
         usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
         token_budget=TokenBudget(input_max_tokens=40),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.input_max_tokens") == 40
@@ -1352,7 +1378,7 @@ async def test_token_budget_absent_no_budget_surface() -> None:
         usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
         token_budget=None,
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert "openarmature.prompt.token_budget.input_max_tokens" not in attrs
@@ -1383,7 +1409,7 @@ async def test_token_budget_no_usage_omits_exceeded_signal() -> None:
         error_type="ProviderUnavailable",
         error_message="down",
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.input_max_tokens") == 10
@@ -1406,7 +1432,7 @@ async def test_malformed_usage_counter_reaches_no_otel_surface() -> None:
         usage=Usage(prompt_tokens=None, completion_tokens=7, total_tokens=None),
         token_budget=TokenBudget(input_max_tokens=10, total_max_tokens=15),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
 
     # Span: null counters omitted per-field, the sound one present (both mirrors).
@@ -1441,7 +1467,7 @@ async def test_token_budget_both_bounds_exceeded_double_increment() -> None:
         usage=Usage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
         token_budget=TokenBudget(input_max_tokens=10, total_max_tokens=15),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.input_max_tokens") == 10
@@ -1471,7 +1497,7 @@ async def test_token_budget_total_falls_back_to_prompt_plus_completion() -> None
         usage=Usage(prompt_tokens=12, completion_tokens=4, total_tokens=None),
         token_budget=TokenBudget(total_max_tokens=10),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.llm.token_budget.exceeded") is True
@@ -1497,7 +1523,7 @@ async def test_token_budget_missing_input_count_omits_evaluation() -> None:
         usage=Usage(prompt_tokens=None, completion_tokens=500, total_tokens=500),
         token_budget=TokenBudget(input_max_tokens=100),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     # Declared bound still surfaces; the evaluation does not (input count missing).
@@ -1521,7 +1547,7 @@ async def test_token_budget_zero_bound_exceeds_but_skips_utilization() -> None:
         usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
         token_budget=TokenBudget(input_max_tokens=0),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.input_max_tokens") == 0
@@ -1551,7 +1577,7 @@ async def test_token_budget_zero_total_bound_exceeds_but_skips_utilization() -> 
         usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
         token_budget=TokenBudget(total_max_tokens=0),
     )
-    points, llm_spans = await _drive_metrics_events([event])
+    points, llm_spans = await _drive_metrics_events(_call_events(event))
 
     attrs: dict[str, Any] = dict(llm_spans[0].attributes or {})
     assert attrs.get("openarmature.prompt.token_budget.total_max_tokens") == 0
@@ -1565,9 +1591,9 @@ async def test_token_budget_zero_total_bound_exceeds_but_skips_utilization() -> 
 
 
 async def test_token_budget_exceeded_emits_one_warning_log(caplog: pytest.LogCaptureFixture) -> None:
-    # §7 (proposal 0083): an over-budget attempt emits exactly ONE WARNING record
+    # §7 (proposal 0083): an over-budget call emits exactly ONE WARNING record
     # on the openarmature.observability logger naming the breached bound; an
-    # under-budget attempt emits none. The record is one-per-attempt, not
+    # under-budget call emits none. The record is one-per-call, not
     # one-per-bound, and fires independent of the span-attr / metric surfaces.
     from openarmature.llm.response import Usage
     from openarmature.prompts import TokenBudget
@@ -1579,7 +1605,7 @@ async def test_token_budget_exceeded_emits_one_warning_log(caplog: pytest.LogCap
         usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
         token_budget=TokenBudget(input_max_tokens=10),
     )
-    await _drive_metrics_events([over])
+    await _drive_metrics_events(_call_events(over))
     warns = [r for r in caplog.records if r.name == "openarmature.observability"]
     assert len(warns) == 1
     assert warns[0].levelno == logging.WARNING
@@ -1590,13 +1616,15 @@ async def test_token_budget_exceeded_emits_one_warning_log(caplog: pytest.LogCap
         usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
         token_budget=TokenBudget(input_max_tokens=40),
     )
-    await _drive_metrics_events([under])
+    await _drive_metrics_events(_call_events(under))
     assert [r for r in caplog.records if r.name == "openarmature.observability"] == []
 
     # The §7 log is its own surface: it fires even with BOTH the span
     # (disable_llm_spans) and metric (enable_metrics off) surfaces suppressed.
     caplog.clear()
-    _, llm_spans = await _drive_metrics_events([over], enable_metrics=False, disable_llm_spans=True)
+    _, llm_spans = await _drive_metrics_events(
+        _call_events(over), enable_metrics=False, disable_llm_spans=True
+    )
     assert llm_spans == []
     warns = [r for r in caplog.records if r.name == "openarmature.observability"]
     assert len(warns) == 1
@@ -1631,7 +1659,7 @@ async def test_token_budget_warning_log_names_prompt_identity(caplog: pytest.Log
         usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
         token_budget=TokenBudget(input_max_tokens=10),
     )
-    await _drive_metrics_events([event])
+    await _drive_metrics_events(_call_events(event))
     warns = [r for r in caplog.records if r.name == "openarmature.observability"]
     assert len(warns) == 1
     msg = warns[0].getMessage()
@@ -1642,8 +1670,8 @@ async def test_token_budget_warning_log_names_prompt_identity(caplog: pytest.Log
 async def test_token_budget_warning_log_on_structured_output_failure(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    # §7 (proposal 0083): the WARNING log fires on an over-budget
-    # structured_output_invalid failure attempt (it carries usage, proposal
+    # §7 (proposal 0083): the WARNING log fires on a call that ends in an
+    # over-budget structured_output_invalid failure (it carries usage, proposal
     # 0082), parity with the completion path; a no-usage failure emits none.
     from openarmature.llm.response import Usage
     from openarmature.prompts import TokenBudget
@@ -1656,7 +1684,7 @@ async def test_token_budget_warning_log_on_structured_output_failure(
         usage=Usage(prompt_tokens=20, completion_tokens=16, total_tokens=36),
         token_budget=TokenBudget(input_max_tokens=10),
     )
-    await _drive_metrics_events([failed])
+    await _drive_metrics_events(_call_events(failed))
     warns = [r for r in caplog.records if r.name == "openarmature.observability"]
     assert len(warns) == 1
     assert "input 20 > 10" in warns[0].getMessage()
@@ -1669,14 +1697,14 @@ async def test_token_budget_warning_log_on_structured_output_failure(
         usage=None,
         token_budget=TokenBudget(input_max_tokens=10),
     )
-    await _drive_metrics_events([no_usage])
+    await _drive_metrics_events(_call_events(no_usage))
     assert [r for r in caplog.records if r.name == "openarmature.observability"] == []
 
 
-async def test_token_budget_warning_log_multibound_and_per_attempt(caplog: pytest.LogCaptureFixture) -> None:
+async def test_token_budget_warning_log_multibound_and_per_call(caplog: pytest.LogCaptureFixture) -> None:
     # §7 (proposal 0083): a both-bounds breach renders "input .. > .., total .. > .."
-    # in ONE record (input then total order); N over-budget attempts emit N records
-    # (one per exceedance, not per bound).
+    # in ONE record (input then total order). A call whose two attempts both run
+    # over budget emits one record, and two such calls emit two.
     from openarmature.llm.response import Usage
     from openarmature.prompts import TokenBudget
     from tests._helpers.typed_event import make_retry_attempt_event
@@ -1686,22 +1714,138 @@ async def test_token_budget_warning_log_multibound_and_per_attempt(caplog: pytes
         usage=Usage(prompt_tokens=20, completion_tokens=10, total_tokens=30),
         token_budget=TokenBudget(input_max_tokens=10, total_max_tokens=15),
     )
-    await _drive_metrics_events([both])
+    await _drive_metrics_events(_call_events(both))
     warns = [r for r in caplog.records if r.name == "openarmature.observability"]
     assert len(warns) == 1
     assert "input 20 > 10, total 30 > 15" in warns[0].getMessage()
 
-    caplog.clear()
-    attempts = [
+    over = Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21)
+    budget = TokenBudget(input_max_tokens=10)
+    retried_call = _call_events(
         make_retry_attempt_event(
-            llm_attempt_index=i,
-            usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
-            token_budget=TokenBudget(input_max_tokens=10),
-        )
-        for i in range(2)
-    ]
-    await _drive_metrics_events(attempts)
+            llm_attempt_index=0,
+            usage=over,
+            token_budget=budget,
+            error_category="structured_output_invalid",
+            error_type="StructuredOutputInvalid",
+            error_message="no match",
+        ),
+        make_retry_attempt_event(llm_attempt_index=1, usage=over, token_budget=budget),
+    )
+    caplog.clear()
+    await _drive_metrics_events(retried_call)
+    assert len([r for r in caplog.records if r.name == "openarmature.observability"]) == 1
+
+    caplog.clear()
+    await _drive_metrics_events([*retried_call, *retried_call])
     assert len([r for r in caplog.records if r.name == "openarmature.observability"]) == 2
+
+
+async def test_token_budget_retry_within_budget_evaluates_the_last_attempt(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # §5.5.15 / §11.2: attempt 0 runs over budget and fails structured output;
+    # the retry, attempt 1, comes in under. Each span carries its own attempt's
+    # signal, but the WARNING log and the budget instruments evaluate once, from
+    # the call's terminal event, so the call is under budget: no record, no
+    # counter increment, and one utilization sample from attempt 1.
+    from openarmature.llm.response import Usage
+    from openarmature.prompts import TokenBudget
+    from tests._helpers.typed_event import make_retry_attempt_event
+
+    caplog.set_level(logging.WARNING, logger="openarmature.observability")
+    budget = TokenBudget(input_max_tokens=10)
+    events = _call_events(
+        make_retry_attempt_event(
+            llm_attempt_index=0,
+            usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
+            token_budget=budget,
+            error_category="structured_output_invalid",
+            error_type="StructuredOutputInvalid",
+            error_message="no match",
+        ),
+        make_retry_attempt_event(
+            llm_attempt_index=1,
+            usage=Usage(prompt_tokens=5, completion_tokens=1, total_tokens=6),
+            token_budget=budget,
+        ),
+    )
+    points, llm_spans = await _drive_metrics_events(events)
+
+    by_idx = {
+        dict(s.attributes or {})["openarmature.llm.attempt_index"]: dict(s.attributes or {})
+        for s in llm_spans
+    }
+    assert by_idx[0]["openarmature.llm.token_budget.exceeded"] is True
+    assert by_idx[1]["openarmature.llm.token_budget.exceeded"] is False
+    assert [r for r in caplog.records if r.name == "openarmature.observability"] == []
+    assert [p for p in points if p[0] == _TB_EXCEEDED] == []
+    util = [p for p in points if p[0] == _TB_UTILIZATION]
+    assert len(util) == 1
+    assert util[0][2] == 1
+    assert util[0][1] == 0.5
+
+
+async def test_token_budget_attempt_events_alone_record_no_call_surfaces(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # §5.5.15 / §11.2: the WARNING log and the budget instruments come from the
+    # terminal event only. An over-budget attempt event with no terminal event
+    # after it sets the span attribute and nothing else.
+    from openarmature.llm.response import Usage
+    from openarmature.prompts import TokenBudget
+    from tests._helpers.typed_event import make_retry_attempt_event
+
+    caplog.set_level(logging.WARNING, logger="openarmature.observability")
+    attempt = make_retry_attempt_event(
+        usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
+        token_budget=TokenBudget(input_max_tokens=10),
+    )
+    points, llm_spans = await _drive_metrics_events([attempt])
+
+    assert dict(llm_spans[0].attributes or {})["openarmature.llm.token_budget.exceeded"] is True
+    assert [r for r in caplog.records if r.name == "openarmature.observability"] == []
+    assert [p for p in points if "token_budget" in p[0]] == []
+    # token.usage stays per attempt.
+    assert any(p[0] == "openarmature.gen_ai.client.token.usage" for p in points)
+
+
+async def test_token_budget_failed_call_is_evaluated_only_for_structured_output_invalid(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # §5.5.15 / §11.2: of the failure categories, only structured_output_invalid
+    # is evaluated. A failure of another category is skipped even when its
+    # terminal event carries usage, which no bundled provider produces but a
+    # custom one can.
+    from openarmature.llm.response import Usage
+    from openarmature.prompts import TokenBudget
+    from tests._helpers.typed_event import make_failed_event
+
+    caplog.set_level(logging.WARNING, logger="openarmature.observability")
+    over = Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21)
+    budget = TokenBudget(input_max_tokens=10)
+
+    evaluated = make_failed_event(
+        error_category="structured_output_invalid",
+        error_type="StructuredOutputInvalid",
+        usage=over,
+        token_budget=budget,
+    )
+    points, _ = await _drive_metrics_events([evaluated])
+    assert len([r for r in caplog.records if r.name == "openarmature.observability"]) == 1
+    exceeded = [p for p in points if p[0] == _TB_EXCEEDED]
+    assert len(exceeded) == 1 and exceeded[0][1] == 1
+
+    caplog.clear()
+    skipped = make_failed_event(
+        error_category="provider_invalid_response",
+        error_type="ProviderInvalidResponse",
+        usage=over,
+        token_budget=budget,
+    )
+    points, _ = await _drive_metrics_events([skipped])
+    assert [r for r in caplog.records if r.name == "openarmature.observability"] == []
+    assert [p for p in points if "token_budget" in p[0]] == []
 
 
 async def test_retry_reason_span_attribute() -> None:
@@ -6701,14 +6845,14 @@ async def test_the_token_budget_diagnostic_carries_its_event_name() -> None:
     otel_logger.setLevel(logging.WARNING)
     try:
         await _drive_metrics_events(
-            [
+            _call_events(
                 make_retry_attempt_event(
                     model="test-model",
                     provider="openai",
                     usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
                     token_budget=TokenBudget(input_max_tokens=10),
                 )
-            ]
+            )
         )
     finally:
         otel_logger.removeHandler(sink)
