@@ -2407,11 +2407,11 @@ async def test_each_attempt_span_describes_its_own_request() -> None:
     assert by_index[1]["gen_ai.request.stop_sequences"] == ("END",)
 
 
-async def test_an_attempt_never_sent_has_no_path_attribute() -> None:
-    # observability §5.5: the path attribute is set only when a request was
-    # sent. Attempt 0's connection never opens, so its span has none, and
-    # attempt 1's carries "native". Driven through the provider, which is what
-    # decides whether a request went out.
+async def test_an_attempt_whose_connection_failed_keeps_the_path_attribute() -> None:
+    # observability §5.5: the path attribute is set when a request was sent,
+    # and graph-engine §6 counts a request as sent once it is handed to the
+    # transport. Attempt 0's connection never opens, and its span still carries
+    # "native". Driven through the provider, which is what decides the path.
     import httpx
 
     from openarmature.graph.events import LlmRetryAttemptEvent
@@ -2457,7 +2457,7 @@ async def test_an_attempt_never_sent_has_no_path_attribute() -> None:
     }
     captured: list[Any] = []
     disp_token = _set_active_dispatch(captured.append)
-    inv_token = _set_invocation_id("inv-never-sent")
+    inv_token = _set_invocation_id("inv-connect-failed")
     try:
         provider = OpenAIProvider(
             base_url="http://test", model="gpt-test", api_key="k", transport=httpx.MockTransport(handler)
@@ -2476,7 +2476,7 @@ async def test_an_attempt_never_sent_has_no_path_attribute() -> None:
 
     exporter = InMemorySpanExporter()
     observer = OTelObserver(span_processor=SimpleSpanProcessor(exporter))
-    inv_token = _set_invocation_id("inv-never-sent")
+    inv_token = _set_invocation_id("inv-connect-failed")
     try:
         for event in captured:
             if isinstance(event, LlmRetryAttemptEvent):
@@ -2489,7 +2489,7 @@ async def test_an_attempt_never_sent_has_no_path_attribute() -> None:
     spans = [dict(s.attributes or {}) for s in finished if s.name == "openarmature.llm.complete"]
     by_index = {attrs["openarmature.llm.attempt_index"]: attrs for attrs in spans}
     assert set(by_index) == {0, 1}
-    assert "openarmature.llm.structured_output.path" not in by_index[0]
+    assert by_index[0]["openarmature.llm.structured_output.path"] == "native"
     assert by_index[1]["openarmature.llm.structured_output.path"] == "native"
 
 

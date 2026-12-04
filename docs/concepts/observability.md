@@ -1101,8 +1101,9 @@ merged in. On the schema-directive fallback `input_messages` includes
 the directive, and a call rejected before sending carries the caller's
 messages. `structured_output_path` names the path that request took
 (`"native"`, `"native_unenforced"`, `"tool_coercion"` or
-`"prompt_augmentation"`), and is
-`None` when no `response_schema` was supplied or nothing was sent.
+`"prompt_augmentation"`), and is `None` when no `response_schema` was
+supplied or the call was rejected before sending. A request whose
+connection failed still reports its path.
 
 A custom `Provider` that wants observers to see the same events
 dispatches `LlmCompletionEvent(...)` on success and

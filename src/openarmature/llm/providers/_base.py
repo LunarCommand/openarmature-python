@@ -49,7 +49,7 @@ from ..errors import (
 from ..messages import AssistantMessage, Message, Tool, ToolChoice, UserMessage, _assistant_text
 from ..provider import validate_message_list, validate_tool_choice, validate_tools
 from ..response import Response, RuntimeConfig, Usage
-from ._common import _as_sent, _normalize_response_schema, _schema_not_honored
+from ._common import _normalize_response_schema, _schema_not_honored
 
 # ``current_prompt_group`` / ``current_prompt_result`` are imported
 # lazily inside :meth:`_ProviderBase.complete` to avoid a module-load
@@ -334,6 +334,9 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                     tool_choice=tool_choice,
                     collision_hint=hint,
                 )
+                # graph-engine §6: a request counts as sent once it is handed to
+                # the transport, so it keeps its path even when the connection
+                # then fails before any byte is written.
                 reported = replace(request, structured_output_path=plan.path)
                 stop_sent = self._stop_sequence_sent(body)
                 return body
@@ -352,11 +355,10 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                 attempt_exc: LlmProviderError | None,
                 retry_reason: str | None = None,
             ) -> None:
-                request = _as_sent(reported, attempt_exc)
                 # observability §5.5.7: one record per wire attempt however many
                 # observers are attached, none included, so it precedes the
                 # dispatch check.
-                if _schema_not_honored(request, attempt_exc, stop_sent=stop_sent):
+                if _schema_not_honored(reported, attempt_exc, stop_sent=stop_sent):
                     self._warn_schema_not_honored(call_id, idx)
                 if dispatch is None:
                     return
@@ -365,7 +367,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                         llm_attempt_index=idx,
                         latency_ms=attempt_latency_ms,
                         call_id=call_id,
-                        request=request,
+                        request=reported,
                         active_prompt=active_prompt,
                         active_prompt_group=active_prompt_group,
                         token_budget=(active_prompt.token_budget if active_prompt is not None else None),
@@ -393,7 +395,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                         exc,
                         latency_ms_failed,
                         call_id=call_id,
-                        request=_as_sent(reported, exc),
+                        request=reported,
                         active_prompt=active_prompt,
                         active_prompt_group=active_prompt_group,
                         token_budget=(active_prompt.token_budget if active_prompt is not None else None),

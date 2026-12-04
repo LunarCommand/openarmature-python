@@ -529,7 +529,8 @@ class LlmCompletionEvent:
       does not, ``"tool_coercion"`` when it was sent as a synthetic
       tool's input schema, and ``"prompt_augmentation"`` when the call
       took the schema-directive fallback. ``None`` when no schema was
-      supplied or no request was sent. It names a path rather than
+      supplied or the call was rejected before sending. A request whose
+      connection failed still reports its path. It names a path rather than
       carrying request content, so ``disable_provider_payload`` does
       not gate it.
     - ``active_prompt``: 5-field identity snapshot of the active
