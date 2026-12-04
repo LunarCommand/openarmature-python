@@ -2585,25 +2585,22 @@ async def test_events_carry_the_schema_directive_the_fallback_sent() -> None:
 
 
 @pytest.mark.parametrize(
-    ("error", "path"),
+    "error",
     [
-        pytest.param(httpx.ConnectError, None, id="connect-error"),
-        pytest.param(httpx.ConnectTimeout, None, id="connect-timeout"),
-        pytest.param(httpx.PoolTimeout, None, id="pool-timeout"),
-        pytest.param(httpx.ProxyError, None, id="proxy-error"),
-        pytest.param(httpx.UnsupportedProtocol, None, id="unsupported-protocol"),
-        pytest.param(httpx.WriteError, "native", id="write-error"),
-        pytest.param(httpx.ReadTimeout, "native", id="read-timeout"),
+        pytest.param(httpx.ConnectError, id="connect-error"),
+        pytest.param(httpx.ConnectTimeout, id="connect-timeout"),
+        pytest.param(httpx.PoolTimeout, id="pool-timeout"),
+        pytest.param(httpx.ProxyError, id="proxy-error"),
+        pytest.param(httpx.UnsupportedProtocol, id="unsupported-protocol"),
+        pytest.param(httpx.WriteError, id="write-error"),
+        pytest.param(httpx.ReadTimeout, id="read-timeout"),
     ],
 )
-async def test_a_transport_failure_reports_the_path_only_if_sending_began(
-    error: type[httpx.TransportError], path: str | None
-) -> None:
-    # graph-engine §6: the path is null when no request was sent. httpx raises
-    # the first five before writing any of the request. A write error may have
-    # sent part of it, and a read timeout comes after all of it, so both keep
-    # the path. Those two controls are what show the five nulls are not the
-    # field's default showing through.
+async def test_a_transport_failure_keeps_the_path(error: type[httpx.TransportError]) -> None:
+    # graph-engine §6: a request counts as sent once it is handed to the
+    # transport, so every transport failure keeps the path, including the five
+    # httpx raises before writing any of the request. The field defaults to
+    # null, so "native" is not the default showing through.
     def handler(_req: httpx.Request) -> httpx.Response:
         raise error("boom")
 
@@ -2620,14 +2617,14 @@ async def test_a_transport_failure_reports_the_path_only_if_sending_began(
 
     attempt = next(e for e in events if isinstance(e, LlmRetryAttemptEvent))
     failed = next(e for e in events if isinstance(e, LlmFailedEvent))
-    assert attempt.structured_output_path == path
-    assert failed.structured_output_path == path
+    assert attempt.structured_output_path == "native"
+    assert failed.structured_output_path == "native"
 
 
-async def test_a_retry_after_a_connection_failure_reports_its_own_path() -> None:
-    # Attempt 0's connection never opens, so its event describes its request
-    # with no path. Attempt 1 goes out with the override's temperature and
-    # reports "native", as does the call.
+async def test_a_retry_after_a_connection_failure_reports_its_own_request() -> None:
+    # Attempt 0's connection never opens, and its event still describes the
+    # request it handed to the transport, path included. Attempt 1 goes out
+    # with the override's temperature, and the call reports that request.
     from openarmature.llm import LlmRetryConfig
 
     calls = [0]
@@ -2659,7 +2656,7 @@ async def test_a_retry_after_a_connection_failure_reports_its_own_path() -> None
 
     attempts = [e for e in events if isinstance(e, LlmRetryAttemptEvent)]
     assert [(a.request_params, a.structured_output_path) for a in attempts] == [
-        ({"temperature": 0.2}, None),
+        ({"temperature": 0.2}, "native"),
         ({"temperature": 0.3}, "native"),
     ]
     completion = next(e for e in events if isinstance(e, LlmCompletionEvent))

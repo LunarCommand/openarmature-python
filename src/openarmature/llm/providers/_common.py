@@ -10,10 +10,8 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import Any, cast
 
-import httpx
 from pydantic import BaseModel, ValidationError
 
 from .._event_fields import _EventRequest
@@ -49,27 +47,6 @@ def _normalize_response_schema(
         return schema_dict, response_schema
     validate_response_schema(response_schema)
     return response_schema, None
-
-
-# Raised before any of the request is written: no connection opened, none came
-# free in the pool, the proxy refused the tunnel, or no transport serves the
-# URL's scheme.
-_UNSENT_TRANSPORT_ERRORS = (
-    httpx.ConnectError,
-    httpx.ConnectTimeout,
-    httpx.PoolTimeout,
-    httpx.ProxyError,
-    httpx.UnsupportedProtocol,
-)
-
-
-# graph-engine §6: a request that was never sent reports no path. A failure
-# after the connection opened keeps it, since the provider may have received
-# some or all of the request.
-def _as_sent(request: _EventRequest, exc: LlmProviderError | None) -> _EventRequest:
-    if exc is not None and isinstance(exc.__cause__, _UNSENT_TRANSPORT_ERRORS):
-        return replace(request, structured_output_path=None)
-    return request
 
 
 # observability §5.5.7: an attempt on the native path that finished normally,
@@ -263,7 +240,6 @@ def parse_retry_after(value: str | None) -> float | None:
 
 
 __all__ = [
-    "_as_sent",
     "_augment_messages_with_schema_directive",
     "_canonicalize_dict_keys",
     "_normalize_response_schema",
