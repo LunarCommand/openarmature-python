@@ -24,6 +24,7 @@ from openarmature.llm import (
     AnthropicProvider,
     LlmRetryConfig,
     ProviderInvalidRequest,
+    ProviderInvalidResponse,
     Response,
     RuntimeConfig,
     StructuredOutputInvalid,
@@ -291,6 +292,24 @@ async def test_a_conflicting_extras_output_config_is_rejected_before_sending(ext
     assert bodies == []
 
 
+async def test_a_conflicting_output_config_in_a_retry_override_is_rejected_on_that_attempt() -> None:
+    # No RuntimeConfig field realizes output_config, so the message must not
+    # send the caller looking for a declared field to remove.
+    bodies: list[dict[str, Any]] = []
+    retry = LlmRetryConfig(
+        max_attempts=2,
+        backoff=deterministic_backoff(0),
+        reask=lambda _e: "Add depth_km.",
+        per_attempt_override=[RuntimeConfig(extras={"output_config": "low"})],
+    )
+    with pytest.raises(ProviderInvalidRequest, match="output_config") as info:
+        await _complete(
+            _provider(bodies, [_text('{"crater":"Tycho"}')]), _SURVEY, response_schema=_SCHEMA, retry=retry
+        )
+    assert len(bodies) == 1
+    assert "declared field" not in str(info.value)
+
+
 @pytest.mark.parametrize(
     ("configured", "schema"),
     [
@@ -345,13 +364,105 @@ async def test_the_synthetic_tools_input_becomes_the_replys_text() -> None:
     assert resp.raw["content"][0]["type"] == "tool_use"
 
 
-async def test_a_coerced_reply_in_plain_text_is_validated_as_text() -> None:
-    resp = await _complete(
-        _provider([], [_text(_VALID_TEXT)], structured_output="tool_coercion"),
-        _SURVEY,
-        response_schema=_SCHEMA,
+async def test_text_beside_the_synthetic_call_is_not_part_of_the_value() -> None:
+    reply = _reply(
+        [
+            {"type": "text", "text": "Here is the crater:"},
+            {"type": "tool_use", "id": "toolu_1", "name": "structured_output", "input": _VALID},
+        ],
+        "tool_use",
     )
+    resp = await _complete(
+        _provider([], [reply], structured_output="tool_coercion"), _SURVEY, response_schema=_SCHEMA
+    )
+
     assert resp.parsed == _VALID
+    assert resp.message.content == [TextBlock(text="Here is the crater:"), TextBlock(text=_VALID_TEXT)]
+
+
+async def test_a_coerced_reply_without_the_synthetic_call_fails_validation() -> None:
+    # The text is valid JSON for the schema, so only the missing tool call can
+    # reject it.
+    with pytest.raises(StructuredOutputInvalid, match="no 'structured_output' tool call") as info:
+        await _complete(
+            _provider([], [_text(_VALID_TEXT)], structured_output="tool_coercion"),
+            _SURVEY,
+            response_schema=_SCHEMA,
+        )
+    assert (info.value.finish_reason, info.value.output_content) == ("stop", _VALID_TEXT)
+
+
+# Every property is optional, so `{}` and a partial input both validate, and
+# only the finish reason can reject them.
+_LENIENT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"crater": {"type": "string"}, "depth_km": {"type": "number"}},
+    "additionalProperties": False,
+}
+
+
+@pytest.mark.parametrize(
+    ("reply", "finish_reason", "output"),
+    [
+        # A tool call cut off at max_tokens comes back with an empty input.
+        pytest.param(_coerced({}, "max_tokens"), "length", "{}", id="cut-empty-input"),
+        pytest.param(
+            _coerced({"crater": "Tyc"}, "max_tokens"), "length", '{"crater":"Tyc"}', id="cut-partial"
+        ),
+        pytest.param(_reply([], "max_tokens"), "length", "", id="cut-before-the-call"),
+        pytest.param(
+            _coerced({"crater": "Tycho"}, "refusal"), "content_filter", '{"crater":"Tycho"}', id="refused"
+        ),
+        pytest.param(
+            _text("I can't help with that.", "refusal"),
+            "content_filter",
+            "I can't help with that.",
+            id="refused-in-text",
+        ),
+    ],
+)
+async def test_a_cut_or_refused_coerced_reply_is_surfaced_without_validation(
+    reply: dict[str, Any], finish_reason: str, output: str
+) -> None:
+    with pytest.raises(StructuredOutputInvalid) as info:
+        await _complete(
+            _provider([], [reply], structured_output="tool_coercion"),
+            _SURVEY,
+            response_schema=_LENIENT_SCHEMA,
+        )
+    assert (info.value.finish_reason, info.value.output_content) == (finish_reason, output)
+
+
+async def test_a_coerced_reply_calling_another_tool_is_an_invalid_response() -> None:
+    reply = _reply(
+        [{"type": "tool_use", "id": "toolu_1", "name": "Structured_Output", "input": _VALID}], "tool_use"
+    )
+    with pytest.raises(ProviderInvalidResponse, match="'Structured_Output'"):
+        await _complete(
+            _provider([], [reply], structured_output="tool_coercion"), _SURVEY, response_schema=_SCHEMA
+        )
+
+
+async def test_a_synthetic_input_too_deep_to_rewrite_is_an_invalid_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Python's decoder accepts nesting the encoder cannot rewrite, in a window
+    # whose depth depends on the stack. A real input there is too slow and too
+    # fragile for a unit test, so the encoder is made to fail on a marked input.
+    real_dumps = json.dumps
+
+    def dumps(obj: Any, *args: Any, **kwargs: Any) -> str:
+        if isinstance(obj, dict) and "too_deep" in obj:
+            raise RecursionError("maximum recursion depth exceeded")
+        return real_dumps(obj, *args, **kwargs)
+
+    monkeypatch.setattr(json, "dumps", dumps)
+    with pytest.raises(ProviderInvalidResponse, match="nested too deeply"):
+        await _complete(
+            _provider([], [_coerced({"too_deep": 1})], structured_output="tool_coercion"),
+            _SURVEY,
+            response_schema=_SCHEMA,
+        )
 
 
 @pytest.mark.parametrize(

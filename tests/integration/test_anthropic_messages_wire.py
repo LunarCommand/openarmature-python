@@ -21,7 +21,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
-from pydantic import SecretStr
+from pydantic import BaseModel, ConfigDict, SecretStr
 
 from openarmature.graph import END, GraphBuilder, LlmCompletionEvent, State
 from openarmature.llm import (
@@ -31,6 +31,7 @@ from openarmature.llm import (
     ProviderInvalidModel,
     Response,
     RuntimeConfig,
+    StructuredOutputInvalid,
     TextBlock,
     ThinkingBlock,
     Tool,
@@ -223,6 +224,36 @@ async def test_each_structured_output_path_returns_a_validated_reply(path: str) 
     assert response.finish_reason == "stop"
     assert isinstance(response.parsed, dict)
     assert set(response.parsed) == {"crater", "diameter_km"}
+
+
+class _Crater(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    diameter_km: float
+
+
+async def test_a_pydantic_model_that_forbids_extra_keys_is_accepted_natively() -> None:
+    """The model form the Anthropic page shows. Anthropic rejects an object
+    schema that does not set additionalProperties to false."""
+    response = await _complete(
+        [_CRATER_QUESTION], config=RuntimeConfig(max_tokens=1024), response_schema=_Crater
+    )
+    assert isinstance(response.parsed, _Crater)
+
+
+async def test_a_cut_off_coerced_reply_is_surfaced_not_validated() -> None:
+    """A forced tool call cut off at max_tokens comes back with an empty input,
+    which a schema with no required properties would accept."""
+    lenient = {**_CRATER_SCHEMA, "required": []}
+    with pytest.raises(StructuredOutputInvalid) as info:
+        await _complete(
+            [UserMessage(content="Write a detailed history of lunar exploration.")],
+            structured_output="tool_coercion",
+            config=RuntimeConfig(max_tokens=16),
+            response_schema=lenient,
+        )
+    assert info.value.finish_reason == "length"
 
 
 async def test_an_extras_effort_rides_beside_the_native_format() -> None:

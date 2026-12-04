@@ -156,12 +156,14 @@ parse or validate raises `StructuredOutputInvalid`. See
 forms.
 
 ```python
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from openarmature.llm import AnthropicProvider, RuntimeConfig, UserMessage
 
 
 class Crater(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     name: str
     diameter_km: float
 
@@ -176,6 +178,13 @@ async def describe_crater(provider: AnthropicProvider) -> Crater:
     return response.parsed
 ```
 
+The provider sends your schema unchanged, and Anthropic accepts only
+some schemas. It requires every object to set
+`additionalProperties: false`, which a Pydantic model does with
+`extra="forbid"`, so give that to each model in the schema, nested ones
+included. A schema Anthropic does not accept raises
+`ProviderInvalidRequest` with Anthropic's reason.
+
 The provider asks for structured output in one of three ways, set by
 the `structured_output` constructor argument:
 
@@ -185,11 +194,16 @@ the `structured_output` constructor argument:
 - **`"tool_coercion"`** is for older models without
   `output_config.format`. The request carries one tool, named
   `structured_output`, whose input schema is your schema, and forces the
-  model to call it. The reply reports the tool's input as its text, as
-  JSON, so the message has no tool call, `finish_reason` is `"stop"`,
-  and the reply can go back into the conversation without a tool
-  result. A call that passes its own `tools` or `tool_choice` takes
-  `"prompt_augmentation"` instead, so your tools are never replaced.
+  model to call it. `Response.parsed` comes from that tool's input
+  alone, and a reply that does not call the tool raises
+  `StructuredOutputInvalid`. The reply reports the tool's input as its
+  text, as JSON, so the message has no tool call and the reply can go
+  back into the conversation without a tool result. A reply that ends
+  normally has `finish_reason` `"stop"`. A call that passes a non-empty
+  `tools` list or any `tool_choice` takes `"prompt_augmentation"`
+  instead, so your tools are never replaced. Anthropic does not allow a
+  forced tool together with extended thinking, so the API rejects a
+  call on this path that turns `thinking` on through `extras`.
 - **`"prompt_augmentation"`** adds a directive holding the schema to
   the `system` prompt, and asks for nothing on the wire. Your message
   list is not changed.
@@ -203,7 +217,10 @@ Even on the native path a reply can miss the schema. A refusal
 (`"length"`), and a string `enum` value in the wrong case (`"stop"`)
 all raise `StructuredOutputInvalid`, with the reply's text on
 `output_content` and its `finish_reason` beside it. The provider never
-repairs such a reply. A native-path reply that ends normally but is not
+repairs such a reply. On `"tool_coercion"` a refused or cut-off reply
+raises without being validated, since a tool call cut off at
+`max_tokens` comes back with an empty input that a lenient schema would
+accept. A native-path reply that ends normally but is not
 a JSON object at all also logs the
 `openarmature.structured_output.schema_not_honored` warning, as on
 OpenAI's strict path. A reask, set with `LlmRetryConfig(reask=...)`,
