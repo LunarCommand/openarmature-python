@@ -84,7 +84,7 @@ Three of these (`Unavailable`, `RateLimit`, `ModelNotLoaded`) are
 exported in `TRANSIENT_CATEGORIES`, the canonical "safe to retry"
 set used by the default retry-middleware classifier.
 `StructuredOutputInvalid` and `ProviderUnsupportedContentBlock` are
-non-transient by default. See [Content blocks](../concepts/llms.md#content-blocks-multimodal-user-messages)
+non-transient by default. See [Content blocks](../concepts/llms.md#content-blocks)
 in the LLMs concept page for the multimodal contract; see
 [Structured output](#structured-output) below for the
 `response_schema` path.
@@ -162,6 +162,11 @@ serialized schema and parses-and-validates post-receive. The behavioral
 contract is identical across both paths; the
 `uses_prompt_augmentation_fallback` read-only property lets callers
 inspect which path is active.
+
+`AnthropicProvider` sends the schema as `output_config.format` by
+default, and its `structured_output` constructor argument selects one
+of two fallbacks for older models: a forced synthetic tool, or the same
+prompt augmentation. See [Anthropic](anthropic.md#structured-output).
 
 ### Strict mode
 

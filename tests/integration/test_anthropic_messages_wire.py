@@ -47,6 +47,14 @@ pytestmark = [
     pytest.mark.skipif(not _API_KEY, reason="Requires ANTHROPIC_API_KEY (live Anthropic key)"),
 ]
 
+_CRATER_SCHEMA = {
+    "type": "object",
+    "properties": {"crater": {"type": "string"}, "diameter_km": {"type": "number"}},
+    "required": ["crater", "diameter_km"],
+    "additionalProperties": False,
+}
+_CRATER_QUESTION = UserMessage(content="Name one large crater on the Moon and its diameter in km.")
+
 _LUNAR_FACT = Tool(
     name="lunar_fact",
     description="Look up a physical fact about the Moon by name, such as 'mean radius'.",
@@ -58,12 +66,19 @@ _LUNAR_FACT = Tool(
 )
 
 
-def _provider(*, model: str = _MODEL, api_key: str | None = _API_KEY) -> AnthropicProvider:
-    return AnthropicProvider(model=model, api_key=SecretStr(api_key or ""), base_url=_BASE_URL)
+def _provider(
+    *, model: str = _MODEL, api_key: str | None = _API_KEY, structured_output: Any = "native"
+) -> AnthropicProvider:
+    return AnthropicProvider(
+        model=model,
+        api_key=SecretStr(api_key or ""),
+        base_url=_BASE_URL,
+        structured_output=structured_output,
+    )
 
 
-async def _complete(messages: list[Message], **kwargs: Any) -> Response:
-    provider = _provider()
+async def _complete(messages: list[Message], *, structured_output: Any = "native", **kwargs: Any) -> Response:
+    provider = _provider(structured_output=structured_output)
     try:
         return await provider.complete(messages, **kwargs)
     finally:
@@ -195,3 +210,45 @@ async def test_a_small_max_tokens_cuts_the_reply_short() -> None:
         config=RuntimeConfig(max_tokens=16),
     )
     assert response.finish_reason == "length"
+
+
+@pytest.mark.parametrize("path", ["native", "tool_coercion", "prompt_augmentation"])
+async def test_each_structured_output_path_returns_a_validated_reply(path: str) -> None:
+    response = await _complete(
+        [_CRATER_QUESTION],
+        structured_output=path,
+        config=RuntimeConfig(max_tokens=1024),
+        response_schema=_CRATER_SCHEMA,
+    )
+    assert response.finish_reason == "stop"
+    assert isinstance(response.parsed, dict)
+    assert set(response.parsed) == {"crater", "diameter_km"}
+
+
+async def test_an_extras_effort_rides_beside_the_native_format() -> None:
+    """The API accepts the output_config the provider builds once an extras
+    effort is merged into it."""
+    response = await _complete(
+        [_CRATER_QUESTION],
+        config=RuntimeConfig(max_tokens=1024, extras={"output_config": {"effort": "low"}}),
+        response_schema=_CRATER_SCHEMA,
+    )
+    assert isinstance(response.parsed, dict)
+
+
+async def test_a_coerced_reply_goes_back_as_history() -> None:
+    """A coerced reply carries its answer as text rather than as a tool call,
+    so it can be sent back without a tool result."""
+    first = await _complete(
+        [_CRATER_QUESTION],
+        structured_output="tool_coercion",
+        config=RuntimeConfig(max_tokens=1024),
+        response_schema=_CRATER_SCHEMA,
+    )
+    assert first.message.tool_calls is None
+    follow_up = await _complete(
+        [_CRATER_QUESTION, first.message, UserMessage(content="Is it on the near side? Answer yes or no.")],
+        config=RuntimeConfig(max_tokens=1024),
+    )
+    assert follow_up.finish_reason == "stop"
+    assert _text(follow_up)

@@ -437,13 +437,22 @@ way; failures raise `StructuredOutputInvalid` the same way. The
 `uses_prompt_augmentation_fallback` read-only property lets callers
 inspect which path is active.
 
+`AnthropicProvider` takes the path from its `structured_output`
+constructor argument: `"native"` (the default) sends the schema as
+`output_config.format`, `"tool_coercion"` forces a synthetic tool whose
+input schema is the response schema, for older models, and
+`"prompt_augmentation"` works as above. See
+[Anthropic](../model-providers/anthropic.md#structured-output).
+
 Each call also reports the path its request took, as
 `structured_output_path` on its typed event and
 `openarmature.llm.structured_output.path` on its span:
-`"prompt_augmentation"` for the fallback, and `"native"` or
+`"prompt_augmentation"` for the fallback, `"tool_coercion"` for
+Anthropic's synthetic-tool fallback, and `"native"` or
 `"native_unenforced"` for the native path, depending on strict mode
-(below). On the fallback, the event's `input_messages` includes the
-directive, since it records the messages as sent.
+(below). On the prompt-augmentation fallback, the event's
+`input_messages` includes the directive, since it records the messages
+as sent.
 
 ### Strict mode
 
@@ -468,6 +477,8 @@ cause is an endpoint that accepts `response_format` and ignores it. A
 JSON object that fails validation does not trigger the warning. The
 warning is advisory: the call still raises `StructuredOutputInvalid`,
 and nothing is retried or switched to the fallback because of it.
+`AnthropicProvider` logs the same warning for an attempt on its native
+path.
 
 `strict_mode_supported(schema)` (exported from `openarmature.llm`)
 performs the deep recursive check. The heuristic is conservative:

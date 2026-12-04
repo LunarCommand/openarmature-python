@@ -392,3 +392,27 @@ def test_load_bearing_langfuse_invariants_are_still_declared() -> None:
             f"a guard keyed on that name. The guard is now dead and the fixture's claim rests "
             f"on nothing. Re-point the guard at the fixture's new spelling."
         )
+
+
+# conformance-adapter §5.10: a repeated binding token asserts equality, and a
+# token matches only a present, non-null value. Fixture 041 cannot catch a
+# matcher that drops the equality check: a synthetic tool named apart from its
+# tool_choice also fails that case on `parsed`, so the check needs its own test.
+@pytest.mark.parametrize(
+    ("actual", "match"),
+    [
+        pytest.param(
+            {"tools": [{"name": "a"}], "tool_choice": {"name": "b"}}, "first occurred", id="unequal"
+        ),
+        pytest.param({"tools": [{"name": None}], "tool_choice": {"name": None}}, "non-null", id="null"),
+    ],
+)
+def test_a_binding_token_rejects_a_value_its_other_occurrence_does_not_share(
+    actual: dict[str, Any], match: str
+) -> None:
+    from .harness.wire import match_wire_includes  # noqa: PLC0415
+
+    expected = {"tools": [{"name": "<tool_name_x>"}], "tool_choice": {"name": "<tool_name_x>"}}
+    with pytest.raises(AssertionError, match=match):
+        match_wire_includes(actual, expected)
+    match_wire_includes({"tools": [{"name": "a"}], "tool_choice": {"name": "a"}}, expected)

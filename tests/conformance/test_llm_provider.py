@@ -57,7 +57,7 @@ from .harness import (
 )
 from .harness.capabilities import assert_some_case_ran, capability_skip_reason, report_recognized_skip
 from .harness.mock_messages import FixtureSchemaInvalid
-from .harness.wire import check_wire_includes_body, match_wire_includes
+from .harness.wire import Bindings, check_wire_includes_body, match_wire_includes
 
 CONFORMANCE_DIR = (
     Path(__file__).resolve().parents[2] / "openarmature-spec" / "spec" / "llm-provider" / "conformance"
@@ -69,10 +69,6 @@ CONFORMANCE_DIR = (
 # claim to implement passes." Each subsequent PR drops its own rows as it
 # lands the underlying support.
 _DEFERRED_FIXTURES: dict[str, str] = {
-    # Proposal 0037 (Anthropic Messages mapping) is partial in
-    # conformance.toml: the provider ships without §8.2.5 structured output.
-    "040-anthropic-structured-output-native": "Anthropic structured output (8.2.5) not implemented",
-    "041-anthropic-structured-output-fallback": "Anthropic structured output (8.2.5) not implemented",
     # Proposal 0038 (Google Gemini wire-format mapping) shipped in spec
     # v0.32.0 but python marks it not-yet — the Gemini provider isn't
     # implemented in this release.
@@ -236,6 +232,35 @@ def _load(path: Path) -> dict[str, Any]:
 # Mock-transport machinery
 # ---------------------------------------------------------------------------
 
+# Fixture 001's header: a mock echo, replaced in the served body by the
+# tool_choice name the request carried, so a coercion case's mock can answer
+# with the synthetic tool the implementation named.
+_REQUEST_TOOL_CHOICE_NAME = "<request_tool_choice_name>"
+
+
+def _echo_request(body: Any, request: httpx.Request) -> Any:
+    def tool_choice_name() -> str:
+        tool_choice = request_body(request).get("tool_choice")
+        name = (
+            cast("Mapping[str, Any]", tool_choice).get("name") if isinstance(tool_choice, Mapping) else None
+        )
+        if not isinstance(name, str):
+            raise AssertionError(
+                f"the mock echoes {_REQUEST_TOOL_CHOICE_NAME}, but the request names no tool"
+            )
+        return name
+
+    def substitute(value: Any) -> Any:
+        if value == _REQUEST_TOOL_CHOICE_NAME:
+            return tool_choice_name()
+        if isinstance(value, Mapping):
+            return {k: substitute(v) for k, v in cast("Mapping[str, Any]", value).items()}
+        if isinstance(value, list):
+            return [substitute(v) for v in cast("list[Any]", value)]
+        return value
+
+    return substitute(body)
+
 
 def _build_handler(
     responses: list[Mapping[str, Any]],
@@ -254,12 +279,12 @@ def _build_handler(
             spec = next(iterator)
         except StopIteration as exc:
             raise AssertionError(f"mock provider exhausted at request {len(captured)}") from exc
-        served[id(request)] = spec.get("body")
+        body = _echo_request(spec.get("body"), request)
+        served[id(request)] = body
         if spec.get("connection_failure"):
             # Simulate connect error before any HTTP response.
             raise httpx.ConnectError("simulated connection failure")
         status = int(spec.get("status", 200))
-        body = spec.get("body")
         headers_raw = cast("Mapping[str, Any]", spec.get("headers") or {})
         headers = {str(k): str(v) for k, v in headers_raw.items()}
         if body is None:
@@ -310,12 +335,18 @@ def _build_provider(
             mock_provider_cfg.get("responses") or [],
         )
     transport, captured, served = _build_handler(responses)
+    capabilities = cast("Mapping[str, Any]", mock_provider_cfg.get("capabilities") or {})
     if mapping == "anthropic":
+        # conformance-adapter §5.11: `supports_native_structured_output: false`
+        # sends the call down the mapping's fallback, which for this adapter is
+        # tool-call coercion (anthropic_fallback_tool_coercion).
+        coerce = capabilities.get("supports_native_structured_output", True) is False
         provider: _Provider = AnthropicProvider(
             model=model,
             api_key=SecretStr("test-key"),
             base_url="http://mock-llm.test",
             transport=transport,
+            structured_output="tool_coercion" if coerce else "native",
         )
         return provider, captured, served
     if mapping is not None:
@@ -323,7 +354,6 @@ def _build_provider(
     # ``capabilities.supports_native_response_format: false`` switches
     # the provider into prompt-augmentation fallback mode for structured
     # output. Absent or true ⇒ native path (default).
-    capabilities = cast("Mapping[str, Any]", mock_provider_cfg.get("capabilities") or {})
     supports_native = capabilities.get("supports_native_response_format", True)
     force_fallback = supports_native is False
     provider = OpenAIProvider(
@@ -452,6 +482,7 @@ def _assert_wire_expectations(
     captured: list[httpx.Request],
     wire_count_before: int,
     path: str,
+    bindings: Bindings,
 ) -> None:
     """Check the wire-request assertions against the completion requests
     this call sent to ``path``."""
@@ -483,13 +514,13 @@ def _assert_wire_expectations(
             f"expected_wire_request names {len(expected_bodies)} request(s); the call sent {len(bodies)}"
         )
         for body, want in zip(bodies, expected_bodies, strict=True):
-            match_wire_body(body, want)
+            match_wire_body(body, want, bindings=bindings)
     if includes is not None:
         check_wire_includes_body(includes)
         assert len(bodies) == 1, (
             f"expected_wire_request_includes asserts one request; the call sent {len(bodies)}"
         )
-        match_wire_includes(bodies[0], includes)
+        match_wire_includes(bodies[0], includes, bindings=bindings)
     if absent is not None:
         for idx, body in enumerate(bodies):
             present = [key for key in absent if key in body]
@@ -698,10 +729,12 @@ async def _run_one_case(spec: Mapping[str, Any], *, mapping: str | None) -> None
     mock_cfg = cast("Mapping[str, Any]", spec.get("mock_provider") or {})
     provider, captured, served = _build_provider(mock_cfg, model=_bound_model(spec), mapping=mapping)
     sent_per_call: list[list[httpx.Request]] = []
+    # conformance-adapter §5.10: one binding scope covers the whole case.
+    bindings: Bindings = {}
     try:
         for call_spec in _iter_calls(spec):
             before = len(captured)
-            await _run_one_call(provider, call_spec, captured, served)
+            await _run_one_call(provider, call_spec, captured, served, bindings)
             sent_per_call.append(captured[before:])
     finally:
         await provider.aclose()
@@ -776,6 +809,7 @@ async def _run_one_call(
     call_spec: Mapping[str, Any],
     captured: list[httpx.Request],
     served: Mapping[int, Any],
+    bindings: Bindings,
 ) -> None:
     operation = call_spec.get("operation", "complete")
     expected = cast("Mapping[str, Any]", call_spec.get("expected") or {})
@@ -859,6 +893,7 @@ async def _run_one_call(
             captured=captured,
             wire_count_before=wire_count_before,
             path=path,
+            bindings=bindings,
         )
         return
 
