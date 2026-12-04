@@ -679,7 +679,9 @@ def _synthetic_tool_use_as_text(content: list[Any]) -> tuple[list[Any], list[str
 # beside the call is not part of the value, and a reply without the call has
 # none. §8.2.5: a cut or refused reply is surfaced, never validated into a value;
 # a tool call cut off at max_tokens comes back with an empty input, which a
-# schema with no required properties would accept.
+# schema with no required properties would accept. §7: output_content is the
+# whole mapped message, text beside the call included, so a failure carries it
+# rather than the input alone.
 def _parse_coerced(
     synthetic_inputs: list[str],
     message: AssistantMessage,
@@ -687,29 +689,33 @@ def _parse_coerced(
     schema_dict: dict[str, Any],
     schema_class: type[BaseModel] | None,
 ) -> ParsedValue:
-    content = "".join(synthetic_inputs) if synthetic_inputs else _assistant_text(message.content)
+    output_content = _assistant_text(message.content)
     if finish_reason == "length":
         raise StructuredOutputInvalid(
             "response was cut off before the structured output was complete",
             response_schema=schema_dict,
-            output_content=content,
+            output_content=output_content,
             error_message="the reply stopped at max_tokens, so its structured output may be partial",
         )
     if finish_reason == "content_filter":
         raise StructuredOutputInvalid(
             "response was refused",
             response_schema=schema_dict,
-            output_content=content,
+            output_content=output_content,
             error_message="the model refused, so the reply may not follow the schema",
         )
     if not synthetic_inputs:
         raise StructuredOutputInvalid(
             f"response has no {_SYNTHETIC_TOOL_NAME!r} tool call",
             response_schema=schema_dict,
-            output_content=content,
+            output_content=output_content,
             error_message=f"the reply did not call the {_SYNTHETIC_TOOL_NAME} tool, so it has no input",
         )
-    return _parse_and_validate(content, schema_dict, schema_class)
+    try:
+        return _parse_and_validate("".join(synthetic_inputs), schema_dict, schema_class)
+    except StructuredOutputInvalid as exc:
+        exc.output_content = output_content
+        raise
 
 
 def _wire_to_tool_call(entry: dict[str, Any], *, lenient_args: bool) -> ToolCall:

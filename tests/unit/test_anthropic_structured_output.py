@@ -380,6 +380,33 @@ async def test_text_beside_the_synthetic_call_is_not_part_of_the_value() -> None
     assert resp.message.content == [TextBlock(text="Here is the crater:"), TextBlock(text=_VALID_TEXT)]
 
 
+async def test_a_failed_coerced_reply_carries_the_text_beside_the_call() -> None:
+    # llm-provider §7: output_content is the whole mapped message. Validation
+    # reads the tool input alone, but the failure and the reask replay carry
+    # the text beside it too.
+    first = _reply(
+        [
+            {"type": "text", "text": "Here is the crater:"},
+            {"type": "tool_use", "id": "toolu_1", "name": "structured_output", "input": {"crater": "Tycho"}},
+        ],
+        "tool_use",
+    )
+    bodies: list[dict[str, Any]] = []
+    retry = LlmRetryConfig(max_attempts=2, backoff=deterministic_backoff(0), reask=lambda _e: "Add depth_km.")
+    resp = await _complete(
+        _provider(bodies, [first, _coerced(_VALID)], structured_output="tool_coercion"),
+        _SURVEY,
+        response_schema=_SCHEMA,
+        retry=retry,
+    )
+
+    assert resp.parsed == _VALID
+    assert bodies[1]["messages"][-2] == {
+        "role": "assistant",
+        "content": 'Here is the crater:{"crater":"Tycho"}',
+    }
+
+
 async def test_a_coerced_reply_without_the_synthetic_call_fails_validation() -> None:
     # The text is valid JSON for the schema, so only the missing tool call can
     # reject it.

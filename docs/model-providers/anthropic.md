@@ -215,9 +215,13 @@ LLM event and as `openarmature.llm.structured_output.path` on its span.
 Even on the native path a reply can miss the schema. A refusal
 (`finish_reason` `"content_filter"`), a reply cut off at `max_tokens`
 (`"length"`), and a string `enum` value in the wrong case (`"stop"`)
-all raise `StructuredOutputInvalid`, with the reply's text on
-`output_content` and its `finish_reason` beside it. The provider never
-repairs such a reply. On `"tool_coercion"` a refused or cut-off reply
+usually fail to parse or validate, and then raise
+`StructuredOutputInvalid`, with the reply's text on `output_content`
+and its `finish_reason` beside it. The provider never repairs such a
+reply. The check is the schema, not the finish reason: on the native
+and prompt-augmentation paths a cut-off or refused reply whose text
+still validates is returned, with its `finish_reason` on the
+`Response`. On `"tool_coercion"` a refused or cut-off reply
 raises without being validated, since a tool call cut off at
 `max_tokens` comes back with an empty input that a lenient schema would
 accept. A native-path reply that ends normally but is not
