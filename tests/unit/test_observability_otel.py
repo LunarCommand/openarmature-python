@@ -1631,6 +1631,28 @@ async def test_token_budget_exceeded_emits_one_warning_log(caplog: pytest.LogCap
     assert "input 20 > 10" in warns[0].getMessage()
 
 
+async def test_token_budget_metrics_independent_of_disable_llm_spans() -> None:
+    # §11.1 / §11.2: the budget instruments record with LLM spans disabled,
+    # as the duration and token-usage metrics do. Kills a disable_llm_spans
+    # gate added on the terminal-event path, which the WARNING log test
+    # cannot see because it runs with metrics off.
+    from openarmature.llm.response import Usage
+    from openarmature.prompts import TokenBudget
+    from tests._helpers.typed_event import make_retry_attempt_event
+
+    over = make_retry_attempt_event(
+        usage=Usage(prompt_tokens=20, completion_tokens=1, total_tokens=21),
+        token_budget=TokenBudget(input_max_tokens=10),
+    )
+    points, llm_spans = await _drive_metrics_events(_call_events(over), disable_llm_spans=True)
+
+    assert llm_spans == []
+    exceeded = [p for p in points if p[0] == _TB_EXCEEDED]
+    util = [p for p in points if p[0] == _TB_UTILIZATION]
+    assert len(exceeded) == 1 and exceeded[0][1] == 1
+    assert len(util) == 1 and util[0][1] == 2.0
+
+
 async def test_token_budget_warning_log_names_prompt_identity(caplog: pytest.LogCaptureFixture) -> None:
     # §7 (proposal 0083): the WARNING log names the active prompt's identity
     # (name + version) alongside the breached bound.
