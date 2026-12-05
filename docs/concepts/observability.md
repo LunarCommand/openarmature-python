@@ -154,11 +154,25 @@ A walk-through:
   branch's name as declared on the dispatcher. `None` outside.
   Independent of `fan_out_index`; both may be present simultaneously
   when a parallel-branches branch contains a fan-out (or a fan-out
-  instance contains a parallel-branches node). The combination
-  `(namespace, branch_name, fan_out_index, attempt_index, phase)`
-  uniquely identifies each event source. On the OTel mapping
+  instance contains a parallel-branches node). On the OTel mapping
   side, an `openarmature.node.branch_name` span attribute is added
   in parallel to the existing `openarmature.node.fan_out_index`.
+
+- **`fan_out_index_chain`** and **`branch_name_chain`**: the fan-out
+  index and the branch name at every level, outermost first, one
+  entry per containing graph. An entry is `None` where that level is
+  neither a fan-out instance nor a branch, and both are empty for a
+  node in the outermost graph. `fan_out_index` and `branch_name` are
+  the last entries in each chain that aren't `None`.
+
+`(namespace, branch_name, fan_out_index, attempt_index, phase)`
+identifies an event's source only when no fan-out or branch sits
+inside another. When a fan-out instance runs a subgraph with its own
+fan-out, two outer instances running at once can each hold a node
+with the same innermost values. Use the two chains in place of
+`branch_name` and `fan_out_index` to tell those apart, as the
+[custom observer reconciliation](../patterns/observer-state-reconciliation.md)
+pattern does.
 
 ## Routing errors and the completed event
 

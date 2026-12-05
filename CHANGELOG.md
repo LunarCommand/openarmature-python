@@ -52,6 +52,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 - **A transport error with no message names its type**. httpx often raises a timeout with an empty message, which left `ProviderUnavailable` blank on `OpenAIProvider`, and ending in a bare colon on the embedding and rerank providers and on the Langfuse prompt backend's `PromptStoreUnavailable`. The message now falls back to the exception's type name, such as `ConnectTimeout`.
 
+- **The custom-observer pairing recipe keys on the lineage chains** (graph-engine §6). The *Custom observer: reconciling started → completed pairs* pattern, in the bundled `AGENTS.md` and from `openarmature.patterns`, keyed a node's `started` and `completed` events on `(namespace, branch_name, attempt_index, fan_out_index)` and called that tuple unique. `fan_out_index` and `branch_name` hold only the innermost values, so when a fan-out instance runs a subgraph with its own fan-out, nodes in two outer instances running at once can share the tuple, and the recipe matched one instance's `completed` to the other's `started`. The recipe now keys on `(namespace, branch_name_chain, fan_out_index_chain, attempt_index)`. Its snippet also read `phase` from every event, so it raised on the invocation's start and completion events and on every LLM call's events, and the engine warned on each; it now skips events that are not `NodeEvent`s. The `NodeEvent` docstring and the observability concept page made the same uniqueness claim, and now describe the two chains.
+
 ## [0.17.0] - 2026-10-04
 
 ### Added

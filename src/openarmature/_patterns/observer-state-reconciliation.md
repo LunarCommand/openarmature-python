@@ -11,21 +11,36 @@ reconcile which `completed` matches which `started`?
 ## Approach
 
 The pair identity is the tuple
-`(namespace, branch_name, attempt_index, fan_out_index)`. That
-tuple is unique within an invocation: the namespace separates
-subgraph wrappers from their parents, `branch_name` distinguishes
-parallel-branches branches, `attempt_index` distinguishes retried
-attempts of the same node, and `fan_out_index` distinguishes
-per-instance fan-out copies. Carry per-invocation state in
+`(namespace, branch_name_chain, fan_out_index_chain, attempt_index)`.
+No two node attempts running at the same time in one invocation
+share it. The namespace separates subgraph wrappers from their
+parents. The two chains hold the branch name and the fan-out index
+at every level from the outermost graph down, so they tell apart
+parallel-branches branches and fan-out instances, nested ones
+included. `attempt_index` distinguishes retried attempts of the
+same node. Carry per-invocation state in
 `dict[invocation_id, dict[tuple, value]]`, look up on `completed`,
 and sweep the outer entry when the per-invocation sub-dict
 empties.
 
-Both `branch_name` and `fan_out_index` matter even for nodes that
-look "the same" by name: a node `score` inside parallel-branches
-`branch=fast` vs `branch=slow` produces two distinct pair
-identities, and a per-instance fan-out copy at `fan_out_index=3` is
-not the same as `fan_out_index=4`.
+Key on the chains, not on the `branch_name` and `fan_out_index`
+fields. Those hold only the innermost values. When a fan-out
+instance runs a subgraph with a fan-out of its own, the node in
+inner instance 1 of outer instance 0 and the node in inner
+instance 1 of outer instance 1 have the same namespace, the same
+`fan_out_index` and the same attempt. With the outer instances
+running at once, a key built from those fields matches one
+instance's `completed` to the other's `started`. Their
+`fan_out_index_chain` values differ: `(0, 1)` and `(1, 1)`. The
+same goes for `branch_name` when branches and fan-outs nest.
+
+A node `score` inside parallel-branches `branch=fast` and the same
+node inside `branch=slow` are two pair identities, and so are the
+copies a fan-out runs as instances 3 and 4.
+
+The observer also receives events that are not node events, such
+as the invocation's start and completion and every LLM call, and
+those have no `phase`. Check for `NodeEvent` first.
 
 ## Snippet
 
@@ -33,19 +48,19 @@ not the same as `fan_out_index=4`.
 import time
 from typing import NamedTuple
 
-from openarmature.graph import NodeEvent
+from openarmature.graph import NodeEvent, ObserverEvent
 from openarmature.observability.correlation import current_invocation_id
 
 
-PairKey = tuple[tuple[str, ...], str | None, int, int | None]
+PairKey = tuple[tuple[str, ...], tuple[str | None, ...], tuple[int | None, ...], int]
 
 
 class StepTiming(NamedTuple):
     node_name: str
     namespace: tuple[str, ...]
-    branch_name: str | None
+    branch_name_chain: tuple[str | None, ...]
+    fan_out_index_chain: tuple[int | None, ...]
     attempt_index: int
-    fan_out_index: int | None
     duration_s: float
 
 
@@ -62,16 +77,18 @@ class StepTimingObserver:
         # (metrics exporter, log line, in-test assertion).
         self.timings: list[StepTiming] = []
 
-    async def __call__(self, event: NodeEvent) -> None:
+    async def __call__(self, event: ObserverEvent) -> None:
+        if not isinstance(event, NodeEvent):
+            return
         invocation_id = current_invocation_id()
         if invocation_id is None:
             return
 
         key: PairKey = (
             event.namespace,
-            event.branch_name,
+            event.branch_name_chain,
+            event.fan_out_index_chain,
             event.attempt_index,
-            event.fan_out_index,
         )
 
         if event.phase == "started":
@@ -85,9 +102,9 @@ class StepTimingObserver:
                     StepTiming(
                         node_name=event.node_name,
                         namespace=event.namespace,
-                        branch_name=event.branch_name,
+                        branch_name_chain=event.branch_name_chain,
+                        fan_out_index_chain=event.fan_out_index_chain,
                         attempt_index=event.attempt_index,
-                        fan_out_index=event.fan_out_index,
                         duration_s=time.monotonic() - start,
                     )
                 )
@@ -105,8 +122,9 @@ per node attempt with its duration and identifying tuple.
 - A custom observer needs paired-event state that the spec doesn't
   carry across the pair.
 - The pair identity needs to be unique across fan-out instances or
-  parallel-branches branches; a key shape that omits `branch_name`
-  or `fan_out_index` would collide.
+  parallel-branches branches, including nested ones. A key that
+  omits the chains, or uses the innermost `branch_name` and
+  `fan_out_index` in their place, can collide.
 - Long-running services need the dict to drain naturally as
   invocations complete. The "sweep when sub-dict empties" pattern
   prevents the outer dict from growing per-invocation forever.
@@ -131,5 +149,5 @@ per node attempt with its duration and identifying tuple.
 - [Caller-supplied trace identifiers](https://openarmature.ai/patterns/caller-supplied-trace-identifiers/):
   adjacent pattern for tagging the events your observer sees.
 - Spec: [graph-engine](https://openarmature.org/capabilities/graph-engine/),
-  observer events and the uniqueness invariants for
-  `(namespace, branch_name, attempt_index, fan_out_index)`.
+  observer events, what identifies an event's source, and the
+  lineage chains that tell nested instances apart.

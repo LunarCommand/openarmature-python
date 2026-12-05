@@ -194,12 +194,24 @@ class NodeEvent:
       :class:`FanOutEventConfig`. ``None`` on every other event.
     - ``branch_name`` is the non-empty string name of the
       parallel-branches branch this event came from. ``None`` for
-      nodes outside any branch. The combination of ``namespace``,
-      ``branch_name``, ``fan_out_index``, ``attempt_index``, and
-      ``phase`` jointly uniquely identifies an event source.
-      ``branch_name`` and ``fan_out_index`` are independent; both
-      MAY be present when a branch's subgraph contains a fan-out
-      (or a fan-out instance contains a parallel-branches node).
+      nodes outside any branch. ``branch_name`` and
+      ``fan_out_index`` are independent; both MAY be present when a
+      branch's subgraph contains a fan-out (or a fan-out instance
+      contains a parallel-branches node).
+    - ``fan_out_index_chain`` and ``branch_name_chain`` hold the
+      fan-out index and the branch name at every level, outermost
+      first, one entry per containing graph. An entry is ``None``
+      where that level is neither a fan-out instance nor a branch.
+      Both are empty for a node in the outermost graph.
+      ``fan_out_index`` and ``branch_name`` are the last entries in
+      each chain that aren't ``None``.
+
+    ``namespace``, ``branch_name``, ``fan_out_index``,
+    ``attempt_index`` and ``phase`` together identify an event's
+    source only when no fan-out or branch sits inside another. Two
+    outer fan-out instances running at once can each hold a node
+    with the same innermost values. Use the two chains in place of
+    ``branch_name`` and ``fan_out_index`` to tell those apart.
 
     Invariants:
 
@@ -270,13 +282,13 @@ class NodeEvent:
     parallel_branches_config: ParallelBranchesEventConfig | None = None
     # Per pipeline-utilities §11 / graph-engine §6 (proposal 0011):
     # optional non-empty string populated only on events from nodes
-    # that execute inside a parallel-branches branch. The
-    # combination of ``namespace``, ``branch_name``,
-    # ``fan_out_index``, ``attempt_index``, and ``phase`` jointly
-    # uniquely identifies an event source. ``branch_name`` and
-    # ``fan_out_index`` are independent; both MAY be present
-    # simultaneously when a branch's subgraph contains a fan-out
-    # (and vice versa).
+    # that execute inside a parallel-branches branch. With
+    # ``namespace``, ``fan_out_index``, ``attempt_index`` and
+    # ``phase`` it identifies an event source except under nesting,
+    # where the chains below disambiguate (graph-engine §6).
+    # ``branch_name`` and ``fan_out_index`` are independent; both MAY
+    # be present simultaneously when a branch's subgraph contains a
+    # fan-out (and vice versa).
     branch_name: str | None = None
     # Per proposal 0045 (v0.37.0): per-depth lineage chains parallel
     # to ``namespace``.  Position ``i`` is the fan_out_index (or
