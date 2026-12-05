@@ -865,8 +865,7 @@ class OTelObserver:
                 self._handle_typed_llm_retry_attempt(event)
             return
         # The per-attempt event drives the OTel span; the terminal event drives
-        # only the once-per-call token-budget surfaces. Both stay on the queue
-        # for the Langfuse mapping and the payload and latency consumers.
+        # only the once-per-call token-budget surfaces.
         if isinstance(event, LlmCompletionEvent | LlmFailedEvent):
             self._evaluate_call_token_budget(event)
             return
