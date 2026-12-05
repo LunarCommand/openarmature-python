@@ -7,18 +7,22 @@ Skipped in CI and local runs that don't have them in scope; runs end-to-end
 against a local TEI when invoked with the vars set (the reviewer sets e.g.
 ``TEI_EMBED_URL=http://localhost:8083 TEI_RERANK_URL=http://localhost:8082``).
 
-The ports are read from the env vars, never hardcoded. The bound model
-identifier is a label only (TEI hosts one model per instance and ignores a
-model field in the body); override via ``TEI_EMBED_MODEL`` / ``TEI_RERANK_MODEL``
-when a specific label is wanted.
+The ports are read from the env vars, never hardcoded. ``embed()`` and
+``rerank()`` send no model field, so for them the bound model identifier is a
+label only; override via ``TEI_EMBED_MODEL`` / ``TEI_RERANK_MODEL`` when a
+specific label is wanted. ``ready()`` checks the bound model against the
+server's ``GET /info``, so the ``ready()`` tests read the served id from there
+rather than assume which model the server runs.
 """
 
 from __future__ import annotations
 
 import os
 
+import httpx
 import pytest
 
+from openarmature.llm.errors import ProviderInvalidModel
 from openarmature.retrieval import TeiEmbeddingProvider, TeiRerankProvider
 
 _EMBED_URL = os.environ.get("TEI_EMBED_URL")
@@ -32,6 +36,13 @@ requires_embed = pytest.mark.skipif(
 requires_rerank = pytest.mark.skipif(
     not _RERANK_URL, reason="Requires TEI_RERANK_URL (live TEI reranker instance)"
 )
+
+
+async def _served_model_id(base_url: str) -> str:
+    async with httpx.AsyncClient(base_url=base_url, timeout=10.0) as client:
+        resp = await client.get("/info")
+    resp.raise_for_status()
+    return str(resp.json()["model_id"])
 
 
 @pytest.mark.integration
@@ -134,3 +145,64 @@ async def test_tei_rerank_chunk_and_stitch_global_sort() -> None:
     # Absolute indices into the original 5-document list, no duplicates.
     assert all(0 <= r.index < len(documents) for r in response.results)
     assert len({r.index for r in response.results}) == len(response.results)
+
+
+@pytest.mark.integration
+@requires_embed
+async def test_tei_embed_ready_passes_for_the_served_model() -> None:
+    """ready() passes when the embedding provider is bound to the model the
+    server runs."""
+    provider = TeiEmbeddingProvider(base_url=str(_EMBED_URL), model=await _served_model_id(str(_EMBED_URL)))
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.integration
+@requires_rerank
+async def test_tei_rerank_ready_passes_for_the_served_model() -> None:
+    """ready() passes when the rerank provider is bound to the model the
+    server runs."""
+    provider = TeiRerankProvider(base_url=str(_RERANK_URL), model=await _served_model_id(str(_RERANK_URL)))
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.integration
+@requires_embed
+@requires_rerank
+async def test_tei_ready_rejects_a_model_the_server_does_not_run() -> None:
+    """ready() raises ProviderInvalidModel when the bound model is not the
+    one the server runs, on both providers."""
+    embedder = TeiEmbeddingProvider(base_url=str(_EMBED_URL), model="not-the-served-model")
+    reranker = TeiRerankProvider(base_url=str(_RERANK_URL), model="not-the-served-model")
+    try:
+        with pytest.raises(ProviderInvalidModel, match="not the bound model 'not-the-served-model'"):
+            await embedder.ready()
+        with pytest.raises(ProviderInvalidModel, match="not the bound model 'not-the-served-model'"):
+            await reranker.ready()
+    finally:
+        await embedder.aclose()
+        await reranker.aclose()
+
+
+@pytest.mark.integration
+@requires_embed
+@requires_rerank
+async def test_tei_ready_rejects_the_other_kind_of_server() -> None:
+    """With the URLs swapped, each provider's ready() raises
+    ProviderInvalidModel, even when bound to the model that server runs,
+    rather than the probe's 424 reading as an outage."""
+    embedder = TeiEmbeddingProvider(base_url=str(_RERANK_URL), model=await _served_model_id(str(_RERANK_URL)))
+    reranker = TeiRerankProvider(base_url=str(_EMBED_URL), model=await _served_model_id(str(_EMBED_URL)))
+    try:
+        with pytest.raises(ProviderInvalidModel, match="which is not an embedding model"):
+            await embedder.ready()
+        with pytest.raises(ProviderInvalidModel, match="which is not a reranker"):
+            await reranker.ready()
+    finally:
+        await embedder.aclose()
+        await reranker.aclose()

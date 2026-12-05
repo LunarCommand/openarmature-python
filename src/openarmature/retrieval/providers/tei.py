@@ -109,6 +109,47 @@ def _classify_tei_http_error(resp: httpx.Response) -> LlmProviderError:
     return ProviderUnavailable(message or f"HTTP {status}")
 
 
+async def _check_served_model(client: httpx.AsyncClient, model: str, *, kind: str, described: str) -> None:
+    """Raise unless the server's ``GET /info`` names ``model`` and a ``kind`` model.
+
+    ``kind`` is the ``model_type`` key the provider needs, and ``described``
+    names that kind in the error message. Returns without checking when the
+    server has no ``/info``.
+    """
+    # retrieval-provider §3 / §5: ready() MUST surface provider_invalid_model
+    # when the backend does not serve the bound model. A TEI instance serves
+    # one model and names it at GET /info. A 404 there means the server does
+    # not say which model it runs, so the caller's probe is the only check.
+    try:
+        resp = await client.get("/info")
+    except httpx.HTTPError as exc:
+        raise ProviderUnavailable(f"GET /info failed: {str(exc) or type(exc).__name__}") from exc
+    if resp.status_code == 404:
+        return
+    if resp.status_code != 200:
+        raise _classify_tei_http_error(resp)
+    try:
+        info_raw = resp.json()
+    except (ValueError, RecursionError) as exc:
+        raise ProviderInvalidResponse("TEI /info response is not valid JSON") from exc
+    if not isinstance(info_raw, dict):
+        raise ProviderInvalidResponse("TEI /info response is not a JSON object")
+    info = cast("dict[str, Any]", info_raw)
+    model_type = info.get("model_type")
+    if not isinstance(model_type, dict):
+        raise ProviderInvalidResponse("TEI /info response has no model_type object")
+    # served_model_name is absent on older TEI releases; model_id alone names
+    # the model there.
+    names = [name for name in (info.get("model_id"), info.get("served_model_name")) if isinstance(name, str)]
+    if not names:
+        raise ProviderInvalidResponse("TEI /info response names no model")
+    served = repr(names[0]) if len(set(names)) == 1 else f"{names[0]!r} (served as {names[1]!r})"
+    if kind not in model_type:
+        raise ProviderInvalidModel(f"the TEI server runs {served}, which is not {described}")
+    if model not in names:
+        raise ProviderInvalidModel(f"the TEI server runs {served}, not the bound model {model!r}")
+
+
 # Absence-is-meaningful per observability §5.5.2: only caller-supplied keys
 # appear in the event's request_params -- "the field was not supplied for this
 # call", distinct from a supplied default. For TEI, input_type joins dimensions
@@ -150,8 +191,10 @@ class TeiEmbeddingProvider:
     client-side ``query_prefix`` / ``document_prefix`` strings (the fallback for
     models without configured prompts). ``embed()`` posts to ``/embed``.
 
-    ``ready()`` verifies the bound model with a minimal one-input ``/embed``
-    probe (TEI serves no model catalog).
+    ``ready()`` checks that the server's ``GET /info`` names the bound model,
+    as its model id or its served model name, and an embedding model, then
+    sends a minimal one-input ``/embed`` probe. A server without ``/info``
+    gets the probe alone.
     """
 
     def __init__(
@@ -205,10 +248,15 @@ class TeiEmbeddingProvider:
         await self._client.aclose()
 
     async def ready(self) -> None:
-        """Verify the bound embedding model is reachable and serving."""
-        # A minimal one-input /embed probe surfaces provider_invalid_model
-        # (404) / provider_unavailable (5xx) / provider_authentication exactly
-        # as a real embed() would. TEI serves no /models catalog.
+        """Verify the bound embedding model is reachable and serving.
+
+        Raises ``ProviderInvalidModel`` when the server runs another model,
+        or a model that is not an embedding model.
+        """
+        await _check_served_model(self._client, self.model, kind="embedding", described="an embedding model")
+        # /info says what is loaded; the probe shows it answers. It surfaces
+        # provider_invalid_model (404) / provider_unavailable (5xx) /
+        # provider_authentication exactly as a real embed() would.
         body = {"inputs": ["ready"]}
         try:
             resp = await self._client.post("/embed", json=body)
@@ -426,8 +474,10 @@ class TeiRerankProvider:
     ``rerank()`` posts to ``/rerank``, chunk-and-stitching across ``chunk_size``
     when the candidate pool is larger.
 
-    ``ready()`` verifies the bound model with a minimal one-document ``/rerank``
-    probe (TEI serves no model catalog).
+    ``ready()`` checks that the server's ``GET /info`` names the bound model,
+    as its model id or its served model name, and a reranker, then sends a
+    minimal one-document ``/rerank`` probe. A server without ``/info`` gets
+    the probe alone.
     """
 
     def __init__(
@@ -474,10 +524,15 @@ class TeiRerankProvider:
         await self._client.aclose()
 
     async def ready(self) -> None:
-        """Verify the bound rerank model is reachable and serving."""
-        # A minimal one-document /rerank probe surfaces provider_invalid_model
-        # (404) / provider_unavailable (5xx) / provider_authentication exactly
-        # as a real rerank() would. TEI serves no /models catalog.
+        """Verify the bound rerank model is reachable and serving.
+
+        Raises ``ProviderInvalidModel`` when the server runs another model,
+        or a model that is not a reranker.
+        """
+        await _check_served_model(self._client, self.model, kind="reranker", described="a reranker")
+        # /info says what is loaded; the probe shows it answers. It surfaces
+        # provider_invalid_model (404) / provider_unavailable (5xx) /
+        # provider_authentication exactly as a real rerank() would.
         body = {"query": "ready", "texts": ["ready"], "truncate": False, "return_text": False}
         try:
             resp = await self._client.post("/rerank", json=body)

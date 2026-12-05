@@ -87,8 +87,10 @@ matrix in the [TEI supported-models docs](https://huggingface.co/docs/text-embed
 ## Wiring the providers
 
 Point the TEI providers at the host ports. `base_url` is the instance root
-(the provider appends `/embed` or `/rerank` itself), and `model` is the
-model you loaded, so the observability layer reports the right identifier:
+(the provider appends `/embed` or `/rerank` itself). `model` is the model
+the server runs: its `--model-id`, or its `--served-model-name` if you set
+one. `ready()` checks it against the server, and the observability layer
+reports it:
 
 ```python
 from openarmature.retrieval import TeiEmbeddingProvider, TeiRerankProvider
@@ -134,8 +136,22 @@ single short text rarely overflows the window.
 
 ## Readiness and smoke tests
 
-`ready()` on either provider issues a minimal probe against its endpoint
-(TEI serves no model catalog, so it is an actual embed / rerank call).
+`ready()` on either provider first reads the server's `GET /info` and
+raises `ProviderInvalidModel` in two cases:
+
+- The server runs the wrong kind of model: a reranker behind
+  `TeiEmbeddingProvider`, or an embedding model behind
+  `TeiRerankProvider`. Swapped URLs show up here.
+- The bound `model` matches neither the server's `model_id` nor its
+  `served_model_name`.
+
+It then sends a minimal embed or rerank call, to show the model answers.
+A server that answers `/info` with a `404`, such as a proxy that doesn't
+pass it through, gets that call alone. A wrong model there fails the call
+with a `424`, which TEI also sends for a real backend failure, so it
+raises `ProviderUnavailable`. A `401` or `403` from `/info` raises
+`ProviderAuthentication`, as it would on any other endpoint.
+
 Before wiring the providers, confirm the containers directly:
 
 ```bash

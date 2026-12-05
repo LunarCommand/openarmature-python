@@ -28,6 +28,7 @@ from openarmature.graph.events import (
 )
 from openarmature.graph.observer import ObserverEvent
 from openarmature.llm.errors import (
+    ProviderAuthentication,
     ProviderInvalidModel,
     ProviderInvalidRequest,
     ProviderInvalidResponse,
@@ -2265,6 +2266,201 @@ def test_tei_chunk_size_must_be_positive() -> None:
             TeiRerankProvider(base_url="http://tei-rerank.test", model="m", chunk_size=bad)
         with pytest.raises(ValueError, match="chunk_size must be positive"):
             TeiEmbeddingProvider(base_url="http://tei-embed.test", model="m", chunk_size=bad)
+
+
+# --- TEI ready(): the /info identity checks ----------------------------------
+
+# (factory, model_type key, bound model, probe path, the kind the other
+# provider needs) for each TEI provider.
+_TEI_READY_CASES = [
+    pytest.param(_tei_embed_provider, "embedding", "tei-embed-test", "/embed", "reranker", id="embed"),
+    pytest.param(_tei_rerank_provider, "reranker", "tei-rerank-test", "/rerank", "embedding", id="rerank"),
+]
+
+
+def _tei_info(kind: str, model_id: Any, served_model_name: Any = ...) -> dict[str, Any]:
+    info: dict[str, Any] = {"model_id": model_id, "model_type": {kind: {}}, "version": "1.9.3"}
+    if served_model_name is not ...:
+        info["served_model_name"] = served_model_name
+    return info
+
+
+def _tei_ready_handler(
+    info_status: int, info_kwargs: dict[str, Any], seen: list[str], probe_status: int = 200
+) -> Any:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(f"{request.method} {request.url.path}")
+        if request.url.path == "/info":
+            return httpx.Response(info_status, **info_kwargs)
+        return httpx.Response(probe_status, json=[])
+
+    return handler
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+@pytest.mark.parametrize(
+    "names",
+    [
+        pytest.param({"model_id": "BOUND", "served_model_name": "BOUND"}, id="both-names"),
+        pytest.param({"model_id": "BAAI/launch-id", "served_model_name": "BOUND"}, id="served-name"),
+        pytest.param({"model_id": "BOUND", "served_model_name": "alias"}, id="model-id"),
+        pytest.param({"model_id": "BOUND"}, id="no-served-name"),
+    ],
+)
+async def test_tei_ready_passes_when_info_names_the_bound_model(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str, names: dict[str, str]
+) -> None:
+    # The bound model may match either name, and an older TEI without
+    # served_model_name is matched on model_id alone. The probe still runs
+    # after /info.
+    resolved = {key: bound if value == "BOUND" else value for key, value in names.items()}
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(200, {"json": _tei_info(kind, **resolved)}, seen))
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+    assert seen == ["GET /info", f"POST {probe}"]
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+@pytest.mark.parametrize(
+    ("names", "served"),
+    [
+        pytest.param({"model_id": "BAAI/other"}, "'BAAI/other'", id="one-name"),
+        pytest.param(
+            {"model_id": "BAAI/other", "served_model_name": "other"},
+            "'BAAI/other' (served as 'other')",
+            id="two-names",
+        ),
+    ],
+)
+async def test_tei_ready_rejects_a_server_running_another_model(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str, names: dict[str, str], served: str
+) -> None:
+    # retrieval-provider §3 / §5: a bound model the server does not run is
+    # provider_invalid_model, raised before the probe is sent.
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(200, {"json": _tei_info(kind, **names)}, seen))
+    try:
+        with pytest.raises(ProviderInvalidModel) as info:
+            await provider.ready()
+    finally:
+        await provider.aclose()
+    assert str(info.value) == f"the TEI server runs {served}, not the bound model {bound!r}"
+    assert seen == ["GET /info"]
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+async def test_tei_ready_rejects_a_server_running_the_other_kind_of_model(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str
+) -> None:
+    # An embedding provider pointed at a reranker, or the reverse, is
+    # provider_invalid_model even when the names match, so the check cannot
+    # pass on the identity match alone.
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(200, {"json": _tei_info(other_kind, bound, bound)}, seen))
+    try:
+        with pytest.raises(ProviderInvalidModel) as info:
+            await provider.ready()
+    finally:
+        await provider.aclose()
+    described = "an embedding model" if kind == "embedding" else "a reranker"
+    assert str(info.value) == f"the TEI server runs {bound!r}, which is not {described}"
+    assert seen == ["GET /info"]
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+async def test_tei_ready_without_info_falls_back_to_the_probe(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str
+) -> None:
+    # A 404 on /info means the server does not say which model it runs, so the
+    # probe alone decides. A wrong model then shows only as the probe's 424,
+    # which stays provider_unavailable.
+    seen: list[str] = []
+    not_found: dict[str, Any] = {"json": {"error": "Not Found"}}
+    provider = make(_tei_ready_handler(404, not_found, seen))
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+    assert seen == ["GET /info", f"POST {probe}"]
+
+    provider = make(_tei_ready_handler(404, not_found, [], probe_status=424))
+    try:
+        with pytest.raises(ProviderUnavailable):
+            await provider.ready()
+    finally:
+        await provider.aclose()
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (401, ProviderAuthentication),
+        (403, ProviderAuthentication),
+        (429, ProviderRateLimit),
+        (500, ProviderUnavailable),
+        (503, ProviderUnavailable),
+    ],
+)
+async def test_tei_ready_info_errors_map_to_their_categories(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str, status: int, expected: type[Exception]
+) -> None:
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(status, {"json": {"error": "nope"}}, seen))
+    try:
+        with pytest.raises(expected):
+            await provider.ready()
+    finally:
+        await provider.aclose()
+    assert seen == ["GET /info"]
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+@pytest.mark.parametrize(
+    "info_kwargs",
+    [
+        pytest.param({"text": "<html>ok</html>"}, id="not-json"),
+        pytest.param({"json": ["BAAI/bge"]}, id="not-an-object"),
+        pytest.param({"json": {"model_id": "m"}}, id="no-model-type"),
+        pytest.param({"json": {"model_id": "m", "model_type": "embedding"}}, id="model-type-not-object"),
+        pytest.param({"json": {"model_type": {"embedding": {}}}}, id="no-names"),
+        pytest.param(
+            {"json": {"model_id": 7, "served_model_name": None, "model_type": {"embedding": {}}}},
+            id="names-not-strings",
+        ),
+    ],
+)
+async def test_tei_ready_rejects_a_malformed_info_reply(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str, info_kwargs: dict[str, Any]
+) -> None:
+    # A 200 /info that is not a TEI info record, as a misconfigured proxy might
+    # send, is provider_invalid_response rather than a silent pass.
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(200, info_kwargs, seen))
+    try:
+        with pytest.raises(ProviderInvalidResponse):
+            await provider.ready()
+    finally:
+        await provider.aclose()
+    assert seen == ["GET /info"]
+
+
+@pytest.mark.parametrize(("make", "kind", "bound", "probe", "other_kind"), _TEI_READY_CASES)
+async def test_tei_ready_probe_failure_after_info_still_raises(
+    make: Any, kind: str, bound: str, probe: str, other_kind: str
+) -> None:
+    # /info passing says the model is loaded, not that it answers.
+    seen: list[str] = []
+    provider = make(_tei_ready_handler(200, {"json": _tei_info(kind, bound, bound)}, seen, probe_status=503))
+    try:
+        with pytest.raises(ProviderUnavailable):
+            await provider.ready()
+    finally:
+        await provider.aclose()
+    assert seen == ["GET /info", f"POST {probe}"]
 
 
 # --- Jina embed + rerank (§8.2 hosted wire mapping) --------------------------
