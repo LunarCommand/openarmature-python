@@ -246,6 +246,9 @@ A few production notes:
 
 ## Where to next
 
+- **[Self-hosted search example](../examples/self-hosted-search.md)**: both
+  TEI providers in a runnable search over a rover maintenance log, with
+  `ready()` at startup and no API key.
 - **[Retrieval Providers](index.md)**: the bundled providers, the
   protocol contract, and the error categories.
 - **[Retrieval concept page](../concepts/retrieval.md)**: embedding,

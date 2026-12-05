@@ -6,8 +6,10 @@ straight to whichever example covers the feature you're learning.
 
 Every demo is a standalone `main.py`. Most run against any
 OpenAI-compatible LLM endpoint (OpenAI's public API, vLLM, LM Studio,
-llama.cpp server, etc.); the landing-site review runs on the
-Anthropic Messages API. All code lives under
+llama.cpp server, etc.). The landing-site review and the multilingual
+archive use the Anthropic Messages API, and each retrieval demo names
+the embedding and rerank services it needs. The self-hosted search
+needs no API key at all. All code lives under
 [`examples/`](https://github.com/LunarCommand/openarmature-python/tree/main/examples)
 in the repo.
 
@@ -80,6 +82,18 @@ the problem you're trying to solve.
   question from a small corpus using embed-then-rerank before
   generation: cosine similarity for recall over the whole corpus,
   a cross-encoder for precision over the shortlist.
+- [**Self-hosted search**](self-hosted-search.md). Search a rover's
+  maintenance log on your own hardware with two Text Embeddings
+  Inference containers and no API key: `ready()` checks each server's
+  model, and a score cutoff returns nothing when the log has no
+  answer.
+- [**Multilingual archive**](multilingual-archive.md). Answer English
+  questions from mission notes in six languages with no translation
+  step: Jina retrieves and reranks across languages, and Claude writes
+  a cited answer with structured output.
+- [**Report triage**](report-triage.md). Route crew trouble reports to
+  the team that owns them with Cohere's classification embeddings and
+  no LLM, and send a close call to a person.
 
 ### Providers
 

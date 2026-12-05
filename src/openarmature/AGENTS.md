@@ -1738,14 +1738,17 @@ _Runnable example programs shipped in the source tree at `examples/`. The full c
 - **`examples/hello-world/main.py`** — Hello-world demo: a 3-node graph where each node makes an LLM call with structured output. Classify a query, then either plan research or write a one-sentence summary.
 - **`examples/landing-site-review/main.py`** — openarmature demo: review candidate lunar landing sites with Claude.
 - **`examples/langfuse-observability/main.py`** — openarmature demo: Langfuse observer + prompt linkage on a lunar mission Q&A pipeline.
+- **`examples/multilingual-archive/main.py`** — openarmature demo: answer questions from mission notes in many languages.
 - **`examples/multimodal-prompt/main.py`** — openarmature demo: two independent analyses of a lunar-mission photograph using versioned prompt templates, a fallback prompt backend, and a multimodal user message.
 - **`examples/nested-subgraphs/main.py`** — openarmature demo: question answering against a tiny document corpus, with two levels of subgraph nesting.
 - **`examples/observer-hooks/main.py`** — openarmature demo: observer hooks for structured logging, per-call metrics, and OTel spans.
 - **`examples/parallel-branches/main.py`** — openarmature demo: enrich a lunar-mission news article with several independent analyses running concurrently.
 - **`examples/production-observability/main.py`** — openarmature demo: production observability with dual OTel + Langfuse observers, caller hooks for trace.input/output, and the canonical TimingMiddleware.
 - **`examples/provider-extras/main.py`** — openarmature demo: reach a vendor knob openarmature does not model, and watch the guardrails that stop you reaching the wrong one.
+- **`examples/report-triage/main.py`** — openarmature demo: route crew trouble reports to the team that owns them.
 - **`examples/retrieval-rag/main.py`** — Retrieval-augmented answering over a lunar knowledge base.
 - **`examples/routing-and-subgraphs/main.py`** — openarmature demo: conditional routing + subgraph with a custom projection.
+- **`examples/self-hosted-search/main.py`** — openarmature demo: search a rover's maintenance log on your own hardware.
 - **`examples/structured-output-reask/main.py`** — openarmature demo: pull a structured mission record out of a prose lunar-landing report, and recover when the reply arrives unusable.
 - **`examples/tool-use/main.py`** — openarmature demo: a lunar-mission assistant that calls local Python functions as tools to answer fact and physics questions about Apollo / Artemis missions.
 

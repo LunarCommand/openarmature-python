@@ -165,6 +165,9 @@ nav:
       - Structured-output reask: examples/structured-output-reask.md
     - Retrieval:
       - Retrieval-augmented answering: examples/retrieval-rag.md
+      - Self-hosted search: examples/self-hosted-search.md
+      - Multilingual archive: examples/multilingual-archive.md
+      - Report triage: examples/report-triage.md
     - Providers:
       - Provider extras: examples/provider-extras.md
       - Landing-site review: examples/landing-site-review.md
