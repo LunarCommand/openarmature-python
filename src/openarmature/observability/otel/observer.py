@@ -148,7 +148,7 @@ from openarmature.observability.llm_event import _token_budget_evaluations, seri
 # trace_id / span_id -- the observer never activates its spans and this record
 # is emitted outside any span context -- so §7 correlation is via
 # correlation_id. The record names the prompt + the breached bound(s), one per
-# over-budget attempt, independent of the §11 metrics opt-in.
+# over-budget call, independent of the §11 metrics opt-in.
 logger = logging.getLogger("openarmature.observability")
 
 
@@ -342,6 +342,17 @@ def _backfill_subgraph_identity(open_span: Any, event: object, depth: int) -> No
     identity = _subgraph_identity_at(event, depth)
     if identity:
         open_span.span.set_attribute("openarmature.subgraph.name", identity)
+
+
+def _llm_metric_dims(event: LlmRetryAttemptEvent | LlmCompletionEvent | LlmFailedEvent) -> dict[str, str]:
+    # §11.3 dimensions shared by the LLM instruments. operation is "chat" for
+    # an LLM completion; gen_ai.request.model / gen_ai.system are the
+    # recognized-core de-facto-standard keys used directly.
+    return {
+        "openarmature.gen_ai.operation": "chat",
+        "gen_ai.request.model": event.model,
+        "gen_ai.system": event.provider,
+    }
 
 
 def _empty_str_frozenset() -> frozenset[str]:
@@ -846,10 +857,6 @@ class OTelObserver:
         # LlmRetryAttemptEvent — one span per attempt under call-level
         # retry (attempt_index 0..N-1), one for a no-retry call.
         if isinstance(event, LlmRetryAttemptEvent):
-            # §7 token-budget WARNING log is its own surface: it fires
-            # independently of both the span (disable_llm_spans) and metric
-            # (enable_metrics) gates.
-            self._maybe_log_token_budget_exceedance(event)
             # §11 metrics record per attempt, independent of span emission
             # (§11.1) — so this runs regardless of disable_llm_spans.
             if self.enable_metrics:
@@ -857,10 +864,11 @@ class OTelObserver:
             if not self.disable_llm_spans:
                 self._handle_typed_llm_retry_attempt(event)
             return
-        # The per-attempt event drives the OTel span, so the terminal
-        # completion / failure events are ignored here. They stay on the queue
+        # The per-attempt event drives the OTel span; the terminal event drives
+        # only the once-per-call token-budget surfaces. Both stay on the queue
         # for the Langfuse mapping and the payload and latency consumers.
         if isinstance(event, LlmCompletionEvent | LlmFailedEvent):
+            self._evaluate_call_token_budget(event)
             return
         # Proposal 0059 embedding observability (observability §5.5.8): emit
         # the openarmature.embedding.complete span from the typed embedding
@@ -1518,14 +1526,7 @@ class OTelObserver:
         """
         if self._duration_histogram is None or self._token_histogram is None:
             return
-        # §11.3 dimensions shared by both instruments. operation is "chat"
-        # for an LLM completion; gen_ai.request.model / gen_ai.system are
-        # the recognized-core de-facto-standard keys used directly.
-        base_dims: dict[str, str] = {
-            "openarmature.gen_ai.operation": "chat",
-            "gen_ai.request.model": event.model,
-            "gen_ai.system": event.provider,
-        }
+        base_dims = _llm_metric_dims(event)
         # Duration (seconds): every attempt. error.type carries the §7
         # category on a failed attempt; absent on success.
         if event.latency_ms is not None:
@@ -1549,41 +1550,58 @@ class OTelObserver:
                     usage.completion_tokens,
                     {**base_dims, "openarmature.gen_ai.token.type": "output"},
                 )
-        # §11.2 (proposal 0083) per-prompt token-budget instruments, from the
-        # shared per-bound evaluation (same per-attempt path as token.usage, so a
-        # structured_output_invalid failure -- which carries usage -- records
-        # too). Utilization on every declared+evaluable bound; the exceeded
-        # counter only when that bound is breached.
-        if (
-            self._token_budget_utilization_histogram is not None
-            and self._token_budget_exceeded_counter is not None
-        ):
-            for ev in _token_budget_evaluations(event.token_budget, usage):
-                dims = {**base_dims, "openarmature.gen_ai.token_budget.kind": ev["kind"]}
-                # The utilization ratio is undefined for a 0 denominator; skip
-                # that one sample. A 0 bound is still counted as exceeded below
-                # (strict actual > max), per §5.5.15.
-                if ev["max"] > 0:
-                    self._token_budget_utilization_histogram.record(ev["actual"] / ev["max"], dims)
-                if ev["actual"] > ev["max"]:
-                    self._token_budget_exceeded_counter.add(1, dims)
 
-    def _maybe_log_token_budget_exceedance(self, event: LlmRetryAttemptEvent) -> None:
+    def _evaluate_call_token_budget(self, event: LlmCompletionEvent | LlmFailedEvent) -> None:
+        # §5.5.15 / §11.2: the WARNING log and the budget instruments evaluate
+        # once per call, from the terminal event. A failure is evaluated only
+        # when it is structured_output_invalid, the one category that carries
+        # the reply's usage. The span attribute stays per attempt, on
+        # _handle_typed_llm_retry_attempt.
+        if isinstance(event, LlmFailedEvent) and event.error_category != "structured_output_invalid":
+            return
+        evaluations = _token_budget_evaluations(event.token_budget, event.usage)
+        if not evaluations:
+            return
+        # §7: the WARNING log is independent of disable_llm_spans and
+        # enable_metrics; the instruments need enable_metrics.
+        self._maybe_log_token_budget_exceedance(event, evaluations)
+        if self.enable_metrics:
+            self._record_token_budget_metrics(event, evaluations)
+
+    def _record_token_budget_metrics(
+        self,
+        event: LlmCompletionEvent | LlmFailedEvent,
+        evaluations: list[dict[str, Any]],
+    ) -> None:
+        # §11.2 (proposal 0083): utilization on every evaluated bound; the
+        # exceeded counter, unit {call}, only on a breached one.
+        if self._token_budget_utilization_histogram is None or self._token_budget_exceeded_counter is None:
+            return
+        base_dims = _llm_metric_dims(event)
+        for ev in evaluations:
+            dims = {**base_dims, "openarmature.gen_ai.token_budget.kind": ev["kind"]}
+            # The utilization ratio is undefined for a 0 denominator; skip
+            # that one sample. A 0 bound is still counted as exceeded below
+            # (strict actual > max), per §5.5.15.
+            if ev["max"] > 0:
+                self._token_budget_utilization_histogram.record(ev["actual"] / ev["max"], dims)
+            if ev["actual"] > ev["max"]:
+                self._token_budget_exceeded_counter.add(1, dims)
+
+    def _maybe_log_token_budget_exceedance(
+        self,
+        event: LlmCompletionEvent | LlmFailedEvent,
+        evaluations: list[dict[str, Any]],
+    ) -> None:
         # §7 (proposal 0083): one vendor-neutral WARNING log record per
-        # over-budget attempt (not per bound). Its own surface -- independent of
-        # disable_llm_spans and enable_metrics -- so it is dispatched here rather
-        # than from the span/metric handlers. Names the prompt + each breached
-        # bound (kind, actual, budget). The OTLP log bridge attaches
-        # correlation_id via its LogRecord factory; it does NOT populate OTel
-        # trace_id / span_id, because the observer never makes its spans current
-        # (start_span with explicit parents) and this record is emitted from the
-        # detached delivery worker, so no span is active at log time. The record
-        # correlates via correlation_id.
-        breached = [
-            ev
-            for ev in _token_budget_evaluations(event.token_budget, event.usage)
-            if ev["actual"] > ev["max"]
-        ]
+        # over-budget call (not per bound), naming the prompt and each breached
+        # bound. The OTLP log bridge attaches correlation_id via its LogRecord
+        # factory; it does NOT populate OTel trace_id / span_id, because the
+        # observer never makes its spans current (start_span with explicit
+        # parents) and this record is emitted from the detached delivery
+        # worker, so no span is active at log time. The record correlates via
+        # correlation_id.
+        breached = [ev for ev in evaluations if ev["actual"] > ev["max"]]
         if not breached:
             return
         active_prompt = event.active_prompt

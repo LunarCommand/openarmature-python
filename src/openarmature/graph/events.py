@@ -811,9 +811,10 @@ class LlmRetryAttemptEvent:
     # Proposal 0083 (graph-engine §6 / observability §5.5.15): the active
     # prompt's advisory per-prompt token budget at LLM-call time. None outside
     # a budgeted prompt-context binding. Typed as Any -- same rationale as
-    # active_prompt. This per-attempt event is the OTel budget-signal source:
-    # the observer compares its bounds against event.usage on every attempt
-    # carrying usage (success OR a structured_output_invalid failure).
+    # active_prompt. This per-attempt event is the source of the OTel span's
+    # exceeded attribute, compared against event.usage on every attempt
+    # carrying usage (success OR a structured_output_invalid failure). The
+    # WARNING log and the budget metrics come from the terminal event instead.
     token_budget: Any = None
     # Proposal 0076: the attempt's output tool calls (ToolCall records),
     # mirroring LlmCompletionEvent.output_tool_calls. Populated on a
