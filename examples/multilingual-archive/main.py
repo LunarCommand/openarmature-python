@@ -302,8 +302,12 @@ async def _index_notes() -> None:
 
 
 def _describe(note_id: int) -> str:
-    # The model picks the source ids, so one may not name a note.
-    return f"{note_id} ({NOTES[note_id][0]})" if 0 <= note_id < len(NOTES) else f"{note_id} (no such note)"
+    return f"{note_id} ({NOTES[note_id][0]})"
+
+
+def _cite(note_id: int, given: Sequence[int]) -> str:
+    # The model picks the source ids, so one may name a note it was not given.
+    return _describe(note_id) if note_id in given else f"{note_id} (not one of the notes given)"
 
 
 async def main() -> None:
@@ -326,7 +330,7 @@ async def main() -> None:
             if final.answer is None:
                 continue
             print("   A: " + "\n      ".join(textwrap.wrap(final.answer.answer, width=70)))
-            sources = ", ".join(_describe(i) for i in final.answer.sources)
+            sources = ", ".join(_cite(i, final.ranked) for i in final.answer.sources)
             print(f"   sources: {sources or 'none'}\n")
     finally:
         await graph.drain()

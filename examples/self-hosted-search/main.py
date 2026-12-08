@@ -231,13 +231,15 @@ async def rerank(state: SearchState) -> Mapping[str, Any]:
         config=RerankRuntimeConfig(return_documents=True),
     )
     # result.index points into the candidate list passed above, so it maps
-    # back to a LOG index through state.candidates. TEI echoed the text, so
-    # result.document holds the entry itself.
-    matches = [
-        Match(entry=state.candidates[result.index], score=result.relevance_score, text=result.document or "")
-        for result in response.results
-        if result.relevance_score >= MIN_SCORE
-    ]
+    # back to a LOG index through state.candidates. TEI echoes the text when
+    # asked; the provider never fills document in, so fall back to the log.
+    matches: list[Match] = []
+    for result in response.results:
+        if result.relevance_score < MIN_SCORE:
+            continue
+        entry = state.candidates[result.index]
+        text = result.document if result.document is not None else LOG[entry]
+        matches.append(Match(entry=entry, score=result.relevance_score, text=text))
     return {"matches": matches}
 
 
@@ -289,13 +291,12 @@ async def main() -> None:
         # ProviderInvalidModel when the server runs another model or the wrong
         # kind of model, such as the two URLs swapped.
         try:
-            await asyncio.gather(_get_embedder().ready(), _get_reranker().ready())
+            await _get_embedder().ready()
+            await _get_reranker().ready()
         except ProviderInvalidModel as exc:
-            print(f"TEI is running a different model than this demo expects: {exc}")
-            return
+            sys.exit(f"TEI is running a different model than this demo expects: {exc}")
         except ProviderUnavailable as exc:
-            print(f"Could not reach TEI ({exc}). Start the containers first.")
-            return
+            sys.exit(f"TEI is not ready ({exc}). Check that both containers are running.")
 
         await _index_log()
         print(f"indexed {len(_log_vectors)} log entries\n")

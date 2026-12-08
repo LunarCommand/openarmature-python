@@ -38,8 +38,8 @@ question, so a low score can mean "no answer here".
 - **`ready()` at startup.** Each provider reads its server's
   `GET /info` and raises `ProviderInvalidModel` when the server runs
   another model, or the wrong kind of model. Swapping the two URLs is
-  caught here, before the first search. A server that is down raises
-  `ProviderUnavailable`.
+  caught here, before the first search. A server that is down, or that
+  answers with a server error, raises `ProviderUnavailable`.
 - **An asymmetric model's query instruction.** BGE embedding models
   expect a search query to begin with an instruction, and documents
   to be embedded as they are. The provider is built with
