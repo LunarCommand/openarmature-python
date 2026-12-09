@@ -28,11 +28,13 @@ which suits a desk that routes many short reports.
 - **`CohereEmbeddingProvider`** from `openarmature.retrieval`.
 - **`input_type="classification"`.** Cohere embeds text differently
   for search and for labeling. `query` and `document` are portable
-  across every embedding provider; `classification` and `clustering`
-  are Cohere's own. Both the past reports and the new ones use
-  `classification`, since both sides are being labeled. On Jina the
-  same value raises `ProviderInvalidRequest` before sending, and the
-  OpenAI and TEI providers ignore it. See [Query vs
+  across every embedding provider; only the Cohere provider takes
+  `classification` and `clustering` as input types. Both the past
+  reports and the new ones use `classification`, since both sides are
+  being labeled. On Jina the same value raises `ProviderInvalidRequest`
+  before sending. The OpenAI provider sends the text unchanged, and so
+  does TEI unless its `input_type_prompt_map` names the value. See
+  [Query vs
   document](../concepts/retrieval.md#query-vs-document-input_type).
 - **One call for a batch.** `embed()` over the list of reports returns
   one vector per report, in order.

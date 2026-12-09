@@ -39,7 +39,8 @@ question, so a low score can mean "no answer here".
   `GET /info` and raises `ProviderInvalidModel` when the server runs
   another model, or the wrong kind of model. Swapping the two URLs is
   caught here, before the first search. A server that is down, or that
-  answers with a server error, raises `ProviderUnavailable`.
+  answers with a server error, raises `ProviderUnavailable`. The demo
+  stops on any readiness failure and names the server that failed.
 - **An asymmetric model's query instruction.** BGE embedding models
   expect a search query to begin with an instruction, and documents
   to be embedded as they are. The provider is built with
@@ -47,8 +48,11 @@ question, so a low score can mean "no answer here".
   `input_type="document"` leaves the log entries unchanged.
 - **Reranked results that carry their text.** With
   `RerankRuntimeConfig(return_documents=True)`, TEI echoes each
-  document, so `ScoredDocument.document` holds the entry.
-  `ScoredDocument.index` still maps the result back to the log.
+  document, so `ScoredDocument.document` holds the entry. The provider
+  never fills it in itself, so the demo falls back to the log when a
+  server leaves it out. `ScoredDocument.index` is the result's position
+  in the candidate list passed to `rerank()`, not in the log, and the
+  demo maps it back to a log entry through the candidates.
 - **A score cutoff.** `MIN_SCORE` drops weak matches. The right value
   depends on the reranker model, so tune it on questions your users
   ask.
@@ -70,8 +74,8 @@ uv run python examples/self-hosted-search/main.py
 | --- | --- | --- |
 | `TEI_EMBED_URL` | `http://localhost:8083` | the embedding server's root |
 | `TEI_RERANK_URL` | `http://localhost:8082` | the reranker server's root |
-| `TEI_EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | must match the server's `--model-id` |
-| `TEI_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | must match the server's `--model-id` |
+| `TEI_EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | the server's `--model-id`, or its `--served-model-name` if set |
+| `TEI_RERANK_MODEL` | `BAAI/bge-reranker-v2-m3` | the server's `--model-id`, or its `--served-model-name` if set |
 
 The query instruction in the code is the one BGE models expect. A
 different embedding model may want a different instruction, or none.

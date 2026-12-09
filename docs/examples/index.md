@@ -125,8 +125,10 @@ the problem you're trying to solve.
 
 ## Configuration
 
-All demos read their LLM client config from environment variables.
-The OpenAI public-API defaults are:
+Most demos read their LLM client config from the environment variables
+below. A demo that uses another service, such as the Anthropic Messages
+API or a retrieval provider, lists that service's variables on its own
+page. The OpenAI public-API defaults are:
 
 | Env var         | Default                    | Notes                                                                            |
 | --------------- | -------------------------- | -------------------------------------------------------------------------------- |

@@ -14,10 +14,11 @@ embeddings alone and no LLM. One `embed()` call for a whole batch of reports.
 **What's interesting in the implementation:**
 
 - `input_type="classification"` is a Cohere value. `query` and `document`
-  work on every embedding provider, but `classification` and `clustering`
-  are Cohere's own. Jina raises `ProviderInvalidRequest` on them before
-  sending, and the OpenAI and TEI providers embed the text as though no
-  input type were set.
+  work on every embedding provider, but only the Cohere provider takes
+  `classification` and `clustering` as input types. Jina raises
+  `ProviderInvalidRequest` on them before sending. The OpenAI provider sends
+  the text unchanged, and so does TEI unless its `input_type_prompt_map`
+  names the value.
 - The past reports and the new ones are embedded with the same input type,
   since both sides are being labeled, not searched.
 - Each team is the average of its past reports' vectors. A report goes to the
@@ -145,7 +146,8 @@ def _mean(vectors: Sequence[Sequence[float]]) -> list[float]:
 
 class Triage(BaseModel):
     report: str
-    team: str
+    # The closest team. The report goes there only when review_reason is None.
+    nearest_team: str
     score: float
     runner_up: str
     margin: float
@@ -185,7 +187,7 @@ async def classify(state: TriageState) -> Mapping[str, Any]:
         results.append(
             Triage(
                 report=report,
-                team=best,
+                nearest_team=best,
                 score=best_score,
                 runner_up=second,
                 margin=margin,
@@ -230,7 +232,8 @@ async def _embed_teams() -> None:
 async def main() -> None:
     if not os.environ.get("COHERE_API_KEY"):
         sys.exit("Set COHERE_API_KEY to run this example.")
-    reports = [" ".join(sys.argv[1:])] if len(sys.argv) > 1 else NEW_REPORTS
+    report = " ".join(sys.argv[1:]).strip()
+    reports = [report] if report else NEW_REPORTS
     graph = build_graph()
     graph.attach_observer(trace)
     try:
@@ -244,7 +247,7 @@ async def main() -> None:
         for result in final.results:
             print(textwrap.fill(result.report, width=76, initial_indent="- ", subsequent_indent="  "))
             if result.review_reason is None:
-                print(f"  -> {result.team} (lead over {result.runner_up}: {result.margin:.3f})")
+                print(f"  -> {result.nearest_team} (lead over {result.runner_up}: {result.margin:.3f})")
             else:
                 print(f"  -> a person: {result.review_reason} (lead {result.margin:.3f})")
     finally:

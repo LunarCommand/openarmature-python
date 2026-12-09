@@ -21,8 +21,6 @@ back as an instance of it.
   instruction text in the code.
 - Jina reports token usage on both surfaces, and the observer prints it from
   the `EmbeddingEvent` and `RerankEvent`.
-- Jina echoes each document's text on rerank when asked, so the reranked
-  notes come back with `ScoredDocument.document` set.
 - The answer node asks for an `ArchiveAnswer` (the answer, and the ids of the
   notes it used). `AnthropicProvider` sends the schema as
   `output_config.format`, the Messages API's native structured output, and
@@ -68,7 +66,6 @@ from openarmature.retrieval import (
     EmbeddingRuntimeConfig,
     JinaEmbeddingProvider,
     JinaRerankProvider,
-    RerankRuntimeConfig,
 )
 
 # ---------------------------------------------------------------------------
@@ -233,7 +230,6 @@ async def rerank(state: ArchiveState) -> Mapping[str, Any]:
         state.question,
         [NOTES[i][1] for i in state.candidates],
         top_k=RERANK_K,
-        config=RerankRuntimeConfig(return_documents=True),
     )
     # result.index points into the candidate list, so map it back to a note id.
     return {"ranked": [state.candidates[result.index] for result in response.results]}
@@ -314,10 +310,16 @@ async def main() -> None:
     missing = [key for key in ("JINA_API_KEY", "ANTHROPIC_API_KEY") if not os.environ.get(key)]
     if missing:
         sys.exit(f"Set {' and '.join(missing)} to run this example.")
-    questions = (" ".join(sys.argv[1:]),) if len(sys.argv) > 1 else QUESTIONS
+    question = " ".join(sys.argv[1:]).strip()
+    questions = (question,) if question else QUESTIONS
     graph = build_graph()
     graph.attach_observer(trace)
     try:
+        # Build all three providers before any billed call, so a key or URL the
+        # Anthropic provider rejects stops the run before Jina is used.
+        _get_embedder()
+        _get_reranker()
+        _get_answerer()
         await _index_notes()
         print(f"indexed {len(_note_vectors)} notes in {len({lang for lang, _ in NOTES})} languages\n")
         for question in questions:

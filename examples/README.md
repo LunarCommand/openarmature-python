@@ -269,8 +269,10 @@ without needing real production credentials.
 
 ## Configuration
 
-All demos configure their LLM client via env vars; OpenAI public-API
-defaults shown:
+Most demos configure their LLM client with the env vars below. A demo
+that uses another service, such as the Anthropic Messages API or a
+retrieval provider, names that service's variables in its entry above
+and in its docstring. OpenAI public-API defaults shown:
 
 | Env var | Default | Notes |
 | --- | --- | --- |

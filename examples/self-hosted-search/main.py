@@ -19,8 +19,9 @@ right kind of model. The retrieve-then-rerank pattern with no LLM in the loop.
   with `query_prefix`, and `input_type="query"` adds it while
   `input_type="document"` sends the entries unchanged.
 - TEI echoes each document's text on rerank when asked, so the results carry
-  `ScoredDocument.document` and the demo prints it directly. The index still
-  maps each result back to its log entry.
+  `ScoredDocument.document`. `ScoredDocument.index` is a position in the
+  candidate list passed to `rerank()`, not in the log, so the demo maps it
+  back to a log entry through the candidates.
 - The reranker's scores run from 0 to 1, and the demo drops anything under
   `MIN_SCORE`. A question the log can't answer then returns nothing, rather
   than the closest unrelated entry.
@@ -58,7 +59,7 @@ from openarmature.graph import (
     RerankEvent,
     State,
 )
-from openarmature.llm import ProviderInvalidModel, ProviderUnavailable
+from openarmature.llm import LlmProviderError, ProviderInvalidModel
 from openarmature.retrieval import (
     EmbeddingRuntimeConfig,
     RerankRuntimeConfig,
@@ -282,22 +283,35 @@ async def _index_log() -> None:
     _log_vectors = response.vectors
 
 
+async def _check_servers() -> None:
+    # ready() reads each server's GET /info, then sends one probe request.
+    # ProviderInvalidModel means the server runs another model or the wrong
+    # kind of model (the two URLs swapped), or the probe got a 404 because the
+    # URL has a path on it. One server at a time, so no probe is still running
+    # when main() closes the clients.
+    servers: tuple[tuple[str, TeiEmbeddingProvider | TeiRerankProvider], ...] = (
+        ("embedding", _get_embedder()),
+        ("rerank", _get_reranker()),
+    )
+    for kind, provider in servers:
+        try:
+            await provider.ready()
+        except ProviderInvalidModel as exc:
+            sys.exit(
+                f"The {kind} server at {provider.base_url} is not running the model this demo "
+                f"expects, or the URL is wrong: {exc}"
+            )
+        except LlmProviderError as exc:
+            sys.exit(f"The {kind} server at {provider.base_url} is not ready: {exc}")
+
+
 async def main() -> None:
-    questions = (" ".join(sys.argv[1:]),) if len(sys.argv) > 1 else QUESTIONS
+    question = " ".join(sys.argv[1:]).strip()
+    questions = (question,) if question else QUESTIONS
     graph = build_graph()
     graph.attach_observer(trace)
     try:
-        # ready() reads each server's GET /info before a probe call. It raises
-        # ProviderInvalidModel when the server runs another model or the wrong
-        # kind of model, such as the two URLs swapped.
-        try:
-            await _get_embedder().ready()
-            await _get_reranker().ready()
-        except ProviderInvalidModel as exc:
-            sys.exit(f"TEI is running a different model than this demo expects: {exc}")
-        except ProviderUnavailable as exc:
-            sys.exit(f"TEI is not ready ({exc}). Check that both containers are running.")
-
+        await _check_servers()
         await _index_log()
         print(f"indexed {len(_log_vectors)} log entries\n")
 
