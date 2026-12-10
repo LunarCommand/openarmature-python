@@ -2,8 +2,10 @@
 
 End-to-end demo projects for `openarmature`. Each is a standalone
 `main.py`. Most run against any OpenAI-compatible LLM endpoint
-(OpenAI's public API, vLLM, LM Studio, llama.cpp server, etc.); the
-landing-site review runs on the Anthropic Messages API.
+(OpenAI's public API, vLLM, LM Studio, llama.cpp server, etc.). The
+landing-site review and the multilingual archive use the Anthropic
+Messages API, and each retrieval demo names the embedding and rerank
+services it needs. The self-hosted search needs no API key at all.
 
 ## Demos
 
@@ -155,6 +157,37 @@ no-op on symmetric OpenAI, meaningful on asymmetric providers), mapping
 `ScoredDocument` results back by `.index`, and retrieval feeding an
 `OpenAIProvider` answer node. Needs `OPENAI_API_KEY` and `COHERE_API_KEY`.
 
+#### [`self-hosted-search/`](./self-hosted-search/main.py)
+
+Search a lunar rover's maintenance log on your own hardware. A technician's
+question is embedded and matched against the log, the closest entries are
+reranked by a cross-encoder, and anything under a score cutoff is dropped,
+so a question the log can't answer returns nothing. Runs against two local
+Text Embeddings Inference containers and needs no API key. Demonstrates:
+`TeiEmbeddingProvider` and `TeiRerankProvider`, `ready()` checking that each
+server runs the model it was bound to, `query_prefix` for a BGE model's
+query instruction, and reranked results that carry their document text.
+
+#### [`multilingual-archive/`](./multilingual-archive/main.py)
+
+Answer English questions from lunar mission notes written in Chinese,
+Russian, Japanese, Hindi, Korean and English, with no translation step.
+Multilingual Jina models retrieve and rerank the notes, and Claude writes
+an English answer that cites the notes it used. Needs `JINA_API_KEY` and
+`ANTHROPIC_API_KEY`. Demonstrates: `JinaEmbeddingProvider` and
+`JinaRerankProvider`, `input_type` realized as Jina's `task`, token usage on
+the retrieval events, and `AnthropicProvider` structured output with a
+Pydantic `response_schema`.
+
+#### [`report-triage/`](./report-triage/main.py)
+
+Route crew trouble reports to the team that owns them (power, life support,
+communications or mobility) by comparing each report with past reports each
+team handled, and send a close call to a person. Embeddings only, no LLM.
+Needs `COHERE_API_KEY`. Demonstrates: `CohereEmbeddingProvider` with
+`input_type="classification"`, nearest-team classification over averaged
+vectors, and one `embed()` call for a batch of reports.
+
 ### Reliability
 
 #### [`structured-output-reask/`](./structured-output-reask/main.py)
@@ -236,8 +269,10 @@ without needing real production credentials.
 
 ## Configuration
 
-All demos configure their LLM client via env vars; OpenAI public-API
-defaults shown:
+Most demos configure their LLM client with the env vars below. A demo
+that uses another service, such as the Anthropic Messages API or a
+retrieval provider, names that service's variables in its entry above
+and in its docstring. OpenAI public-API defaults shown:
 
 | Env var | Default | Notes |
 | --- | --- | --- |
