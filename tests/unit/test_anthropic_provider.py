@@ -9,6 +9,7 @@ is in test_anthropic_structured_output.py.
 from __future__ import annotations
 
 import json
+import traceback
 from typing import Any
 
 import httpx
@@ -108,10 +109,40 @@ def test_a_base_url_ending_in_v1_or_the_messages_path_is_rejected(base_url: str)
     "key",
     ["sk-ant-test-0000\n", " sk-ant-test-0000", "sk-ant-\r\ntest-0000", "sk-ant-\x00test", "sk-ant-tést"],
 )
-def test_a_key_that_cannot_go_in_a_header_is_rejected_without_echoing_it(key: str) -> None:
+def test_a_malformed_key_is_rejected_without_echoing_it(key: str) -> None:
     with pytest.raises(ValueError, match="api_key") as info:
         AnthropicProvider(model="m", api_key=SecretStr(key))
     assert "sk-ant" not in str(info.value)
+
+
+def test_a_malformed_key_is_not_in_the_error_traceback_locals() -> None:
+    # Fails if check_api_key raises while its own api_key local still holds
+    # the plaintext: capture_locals renders every frame's locals, the way an
+    # error tracker that records locals does.
+    with pytest.raises(ValueError) as info:
+        AnthropicProvider(model="m", api_key=SecretStr("sk-ant-test-0000\n"))
+    captured = traceback.TracebackException.from_exception(info.value, capture_locals=True)
+    # This test's own frame shows the key in its source line, so only the
+    # library frames are checked.
+    frames = [frame for frame in captured.stack if frame.filename != __file__]
+    assert "check_api_key" in [frame.name for frame in frames]
+    assert all("sk-ant-test" not in repr(frame.locals) for frame in frames)
+
+
+def test_a_plain_str_key_is_not_in_the_type_error_traceback_locals() -> None:
+    # Fails if the constructor raises its SecretStr TypeError while its
+    # api_key local still holds the plain str, which is usually a working key.
+    with pytest.raises(TypeError) as info:
+        AnthropicProvider(model="m", api_key=_KEY)  # pyright: ignore[reportArgumentType]
+    captured = traceback.TracebackException.from_exception(info.value, capture_locals=True)
+    frames = [frame for frame in captured.stack if frame.filename != __file__]
+    assert "__init__" in [frame.name for frame in frames]
+    assert all("sk-ant-test" not in repr(frame.locals) for frame in frames)
+
+
+async def test_an_empty_key_is_accepted() -> None:
+    provider = AnthropicProvider(model="m", api_key=SecretStr(""))
+    await provider.aclose()
 
 
 async def test_the_key_and_version_go_on_each_request_but_not_the_client_defaults() -> None:

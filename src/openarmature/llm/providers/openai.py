@@ -61,6 +61,7 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel
 
+from openarmature._headers import check_api_key
 from openarmature._managed_extras import ManagedArm, apply_managed_extras
 from openarmature._usage import nonneg_int
 
@@ -233,6 +234,12 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         self._populate_caller_metadata = populate_caller_metadata
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key is not None:
+            try:
+                check_api_key(api_key)
+            except (TypeError, ValueError):
+                # Keeps the key out of a traceback that records locals.
+                del api_key
+                raise
             self._headers["Authorization"] = f"Bearer {api_key}"
         # The client is constructed eagerly; one client per provider is
         # the standard httpx idiom (connection pool reuse).

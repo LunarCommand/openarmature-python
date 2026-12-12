@@ -45,6 +45,7 @@ from typing import Any, cast
 
 import httpx
 
+from openarmature._headers import check_api_key
 from openarmature._managed_extras import ManagedArm, apply_managed_extras
 from openarmature.llm.errors import (
     LlmProviderError,
@@ -234,6 +235,12 @@ class JinaEmbeddingProvider:
         self._populate_caller_metadata = populate_caller_metadata
         # Jina is a hosted vendor; the API key is required and always sent as
         # Authorization: Bearer <key> (§8.2 *Construction*).
+        try:
+            check_api_key(api_key)
+        except (TypeError, ValueError):
+            # Keeps the key out of a traceback that records locals.
+            del api_key
+            raise
         self._headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -492,6 +499,12 @@ class JinaRerankProvider:
         self._populate_caller_metadata = populate_caller_metadata
         # Jina is a hosted vendor; the API key is required and always sent as
         # Authorization: Bearer <key> (§8.2 *Construction*).
+        try:
+            check_api_key(api_key)
+        except (TypeError, ValueError):
+            # Keeps the key out of a traceback that records locals.
+            del api_key
+            raise
         self._headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
