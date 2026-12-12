@@ -129,6 +129,17 @@ def test_a_malformed_key_is_not_in_the_error_traceback_locals() -> None:
     assert all("sk-ant-test" not in repr(frame.locals) for frame in frames)
 
 
+def test_a_plain_str_key_is_not_in_the_type_error_traceback_locals() -> None:
+    # Fails if the constructor raises its SecretStr TypeError while its
+    # api_key local still holds the plain str, which is usually a working key.
+    with pytest.raises(TypeError) as info:
+        AnthropicProvider(model="m", api_key=_KEY)  # pyright: ignore[reportArgumentType]
+    captured = traceback.TracebackException.from_exception(info.value, capture_locals=True)
+    frames = [frame for frame in captured.stack if frame.filename != __file__]
+    assert "__init__" in [frame.name for frame in frames]
+    assert all("sk-ant-test" not in repr(frame.locals) for frame in frames)
+
+
 async def test_an_empty_key_is_accepted() -> None:
     provider = AnthropicProvider(model="m", api_key=SecretStr(""))
     await provider.aclose()

@@ -203,6 +203,8 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
                 f"(got {structured_output!r})"
             )
         if api_key is not None and not isinstance(api_key, SecretStr):  # pyright: ignore[reportUnnecessaryIsInstance]
+            # Keeps the key out of a traceback that records locals.
+            del api_key
             raise TypeError("api_key must be a pydantic SecretStr; wrap the key with SecretStr(...)")
         if api_key is not None:
             # An empty x-api-key is a legal header, and the API answers it

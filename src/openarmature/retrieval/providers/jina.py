@@ -235,7 +235,12 @@ class JinaEmbeddingProvider:
         self._populate_caller_metadata = populate_caller_metadata
         # Jina is a hosted vendor; the API key is required and always sent as
         # Authorization: Bearer <key> (§8.2 *Construction*).
-        check_api_key(api_key)
+        try:
+            check_api_key(api_key)
+        except (TypeError, ValueError):
+            # Keeps the key out of a traceback that records locals.
+            del api_key
+            raise
         self._headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
@@ -494,7 +499,12 @@ class JinaRerankProvider:
         self._populate_caller_metadata = populate_caller_metadata
         # Jina is a hosted vendor; the API key is required and always sent as
         # Authorization: Bearer <key> (§8.2 *Construction*).
-        check_api_key(api_key)
+        try:
+            check_api_key(api_key)
+        except (TypeError, ValueError):
+            # Keeps the key out of a traceback that records locals.
+            del api_key
+            raise
         self._headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",

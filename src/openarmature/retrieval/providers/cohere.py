@@ -262,7 +262,12 @@ class CohereRerankProvider:
         self._populate_caller_metadata = populate_caller_metadata
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key is not None:
-            check_api_key(api_key)
+            try:
+                check_api_key(api_key)
+            except (TypeError, ValueError):
+                # Keeps the key out of a traceback that records locals.
+                del api_key
+                raise
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: httpx.AsyncClient = httpx.AsyncClient(
             base_url=self.base_url,
@@ -528,7 +533,12 @@ class CohereEmbeddingProvider:
         self._populate_caller_metadata = populate_caller_metadata
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key is not None:
-            check_api_key(api_key)
+            try:
+                check_api_key(api_key)
+            except (TypeError, ValueError):
+                # Keeps the key out of a traceback that records locals.
+                del api_key
+                raise
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: httpx.AsyncClient = httpx.AsyncClient(
             base_url=self.base_url,

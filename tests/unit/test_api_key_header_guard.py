@@ -1,3 +1,4 @@
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -70,6 +71,23 @@ def test_a_key_that_is_not_a_str_raises_type_error(build: Callable[[Any], Any], 
     with pytest.raises(TypeError, match="api_key must be a str") as info:
         build(key)
     assert "sk-" not in str(info.value)
+
+
+@pytest.mark.parametrize("key", ["sk-test-0000\n", b"sk-test-0000"], ids=["malformed-str", "bytes"])
+@pytest.mark.parametrize("build", _PROVIDERS.values(), ids=_PROVIDERS.keys())
+def test_the_key_is_not_in_the_error_traceback_locals(build: Callable[[Any], Any], key: object) -> None:
+    # Fails if the constructor or check_api_key raises while its own api_key
+    # local still holds the key: capture_locals renders every frame's locals,
+    # the way an error tracker that records locals does. The malformed str
+    # takes the ValueError path and the bytes key the TypeError path.
+    with pytest.raises((TypeError, ValueError)) as info:
+        build(key)
+    captured = traceback.TracebackException.from_exception(info.value, capture_locals=True)
+    # The _PROVIDERS lambdas and this test's own frame hold the key, so only
+    # the library frames are checked.
+    frames = [frame for frame in captured.stack if frame.filename != __file__]
+    assert {"__init__", "check_api_key"} <= {frame.name for frame in frames}
+    assert all("sk-test" not in repr(frame.locals) for frame in frames)
 
 
 @pytest.mark.parametrize("build", _PROVIDERS.values(), ids=_PROVIDERS.keys())
