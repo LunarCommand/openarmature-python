@@ -432,14 +432,45 @@ async def test_an_empty_signed_thinking_block_is_kept() -> None:
     "entry",
     [
         {"type": "thinking", "thinking": "hmm"},
-        {"type": "thinking", "thinking": ""},
         {"type": "thinking", "thinking": "hmm", "signature": ""},
         {"type": "thinking", "thinking": "hmm", "signature": None},
     ],
 )
-async def test_a_thinking_entry_without_a_signature_is_an_invalid_response(entry: dict[str, Any]) -> None:
+async def test_an_unsigned_thinking_entry_becomes_an_unsigned_block(entry: dict[str, Any]) -> None:
     body = _reply(content=[entry, {"type": "text", "text": "Done."}])
-    with pytest.raises(ProviderInvalidResponse, match="signature"):
+    response = await _complete(_provider([], body=body), [UserMessage(content="q")])
+    assert response.message.content == [ThinkingBlock(text="hmm", signature=None), TextBlock(text="Done.")]
+    assert response.raw["content"][0] == entry
+
+
+@pytest.mark.parametrize(
+    ("entry", "match"),
+    [
+        ({"type": "thinking", "thinking": ""}, "unless the block carries a signature"),
+        ({"type": "thinking", "thinking": "hmm", "signature": 7}, "not a string"),
+    ],
+)
+async def test_a_thinking_entry_that_is_not_a_valid_block_is_an_invalid_response(
+    entry: dict[str, Any], match: str
+) -> None:
+    body = _reply(content=[entry, {"type": "text", "text": "Done."}])
+    with pytest.raises(ProviderInvalidResponse, match=match):
+        await _complete(_provider([], body=body), [UserMessage(content="q")])
+
+
+async def test_an_unsigned_thinking_block_from_a_reply_is_left_out_of_the_next_call() -> None:
+    body = _reply(content=[{"type": "thinking", "thinking": "hmm"}, {"type": "text", "text": "A."}])
+    response = await _complete(_provider([], body=body), [UserMessage(content="q")])
+    requests: list[httpx.Request] = []
+    history = [UserMessage(content="q"), response.message, UserMessage(content="r")]
+    await _complete(_provider(requests), history)
+    assert _sent(requests)["messages"][1]["content"] == [{"type": "text", "text": "A."}]
+
+
+@pytest.mark.parametrize("entry", [{"type": "redacted_thinking", "data": ""}, {"type": "redacted_thinking"}])
+async def test_a_redacted_thinking_entry_without_data_is_an_invalid_response(entry: dict[str, Any]) -> None:
+    body = _reply(content=[entry, {"type": "text", "text": "Done."}])
+    with pytest.raises(ProviderInvalidResponse, match="data"):
         await _complete(_provider([], body=body), [UserMessage(content="q")])
 
 

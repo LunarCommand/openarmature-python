@@ -62,6 +62,12 @@ def test_an_empty_block_is_valid_only_when_signed() -> None:
             empty_token(text="", signature="")
 
 
+def test_a_redacted_block_needs_data() -> None:
+    # llm-provider §3.1.5, §8.2.1.1: an empty block would go out as sent.
+    with pytest.raises(ValidationError, match="at least 1 character"):
+        RedactedThinkingBlock(data="")
+
+
 def test_an_unsigned_text_block_dumps_without_a_signature_key() -> None:
     # rendered_hash and checkpointed state are built from this dump, so an
     # unsigned block's dump keeps the shape it had before the field existed.
