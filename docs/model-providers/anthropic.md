@@ -45,7 +45,7 @@ transport layer keeps its own copy of the headers, though, which a
 traceback's local variables can reach, so an error tracker that records
 locals may still capture the key. A key with surrounding whitespace, a
 control character or a non-ASCII character raises `ValueError` when the
-provider is created, since it cannot be sent in a header. `base_url`
+provider is created, with a message that leaves the key out. `base_url`
 defaults to `https://api.anthropic.com`; pass the host root of a
 gateway to route through one, without a `/v1` suffix.
 

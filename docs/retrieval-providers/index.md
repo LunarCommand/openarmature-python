@@ -109,7 +109,7 @@ response. The retrieval-applicable subset:
 |---|---|
 | `ProviderAuthentication` | 401 / 403 (bad or missing key) |
 | `ProviderRateLimit` | 429 |
-| `ProviderInvalidModel` | 404 (bound model not found) |
+| `ProviderInvalidModel` | 404 (bound model not found), or TEI's `ready()` finding that the server runs another model or the wrong kind of model |
 | `ProviderInvalidRequest` | 400 / 413 / 422 (malformed or over-length request, empty input) |
 | `ProviderUnavailable` | 5xx, network failure, timeout |
 | `ProviderInvalidResponse` | 200 OK that fails to parse, or a malformed response body |
@@ -119,6 +119,14 @@ response. The retrieval-applicable subset:
 retry-middleware classifier uses. A malformed usage figure does not fail
 the call: the vectors or scores are sound, so the count is recorded as
 unknown (`usage = None`) rather than raising.
+
+A bundled provider given an `api_key` that is empty, or that has
+surrounding whitespace, a control character or a non-ASCII character,
+raises `ValueError` when it is created. httpx would reject a key with a
+line break, NUL or trailing whitespace and print it in its error, and
+the rest are almost always a mistake in how the key was loaded. A key
+that is not a `str`, such as a `SecretStr`, raises `TypeError`. Neither
+message includes the key.
 
 ## A minimal example
 

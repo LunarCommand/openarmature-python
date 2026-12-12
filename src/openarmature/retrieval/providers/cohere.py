@@ -49,6 +49,7 @@ from typing import Any, cast
 
 import httpx
 
+from openarmature._headers import check_api_key
 from openarmature._managed_extras import ManagedArm, apply_managed_extras
 from openarmature.llm.errors import (
     LlmProviderError,
@@ -261,6 +262,7 @@ class CohereRerankProvider:
         self._populate_caller_metadata = populate_caller_metadata
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key is not None:
+            check_api_key(api_key)
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: httpx.AsyncClient = httpx.AsyncClient(
             base_url=self.base_url,
@@ -526,6 +528,7 @@ class CohereEmbeddingProvider:
         self._populate_caller_metadata = populate_caller_metadata
         self._headers: dict[str, str] = {"Content-Type": "application/json"}
         if api_key is not None:
+            check_api_key(api_key)
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: httpx.AsyncClient = httpx.AsyncClient(
             base_url=self.base_url,

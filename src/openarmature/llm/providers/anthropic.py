@@ -37,6 +37,7 @@ from urllib.parse import quote, urlparse
 import httpx
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from openarmature._headers import check_api_key
 from openarmature._managed_extras import ManagedArm, apply_managed_extras
 from openarmature._usage import nonneg_int
 
@@ -203,13 +204,10 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             )
         if api_key is not None and not isinstance(api_key, SecretStr):  # pyright: ignore[reportUnnecessaryIsInstance]
             raise TypeError("api_key must be a pydantic SecretStr; wrap the key with SecretStr(...)")
-        # httpx echoes a header value it rejects in the error message, so a
-        # malformed key is refused here, by a message that leaves it out.
-        if api_key is not None and _unsafe_header_value(api_key.get_secret_value()):
-            raise ValueError(
-                "api_key has surrounding whitespace, a control character or a non-ASCII "
-                "character, so it cannot be sent in a header; check how the key was loaded"
-            )
+        if api_key is not None:
+            # An empty x-api-key is a legal header, and the API answers it
+            # with a 401 rather than a transport error.
+            check_api_key(api_key.get_secret_value(), allow_empty=True)
         self.base_url = _validate_base_url(base_url)
         self.model = model
         self._structured_output: _StructuredOutputPath = structured_output
@@ -467,10 +465,6 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
 # ---------------------------------------------------------------------------
 # Request helpers
 # ---------------------------------------------------------------------------
-
-
-def _unsafe_header_value(value: str) -> bool:
-    return value != value.strip() or any(not (" " <= ch <= "~") for ch in value)
 
 
 def _validate_base_url(base_url: str) -> str:

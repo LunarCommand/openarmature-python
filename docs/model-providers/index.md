@@ -89,6 +89,15 @@ in the LLMs concept page for the multimodal contract; see
 [Structured output](#structured-output) below for the
 `response_schema` path.
 
+A bundled provider given an `api_key` with surrounding whitespace, a
+control character or a non-ASCII character raises `ValueError` when it
+is created, and so does an empty key on `OpenAIProvider`. httpx would
+reject a key with a line break, NUL or trailing whitespace and print it
+in its error, and the rest are almost always a mistake in how the key
+was loaded. `OpenAIProvider` takes the key as a `str` and raises
+`TypeError` for anything else; `AnthropicProvider` takes a `SecretStr`.
+Neither message includes the key.
+
 `OpenAIProvider` detects unsupported-content-block rejections via
 the response body (HTTP 400 with an error code or message indicating
 content rejection): a post-receive mapping rather than a static
