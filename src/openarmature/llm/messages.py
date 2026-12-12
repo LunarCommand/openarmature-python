@@ -321,13 +321,15 @@ class RedactedThinkingBlock(BaseModel):
 
     Attributes:
         type: The discriminator literal ``"redacted_thinking"``.
-        data: The provider's opaque blob. Never construct or change it.
+        data: The provider's opaque blob, a non-empty string. Never
+            construct or change it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
     type: Literal["redacted_thinking"] = "redacted_thinking"
-    data: str
+    # llm-provider §3.1.5: data is required; §8.2.1.1: an empty block MUST NOT be sent.
+    data: str = Field(min_length=1)
 
 
 # The blocks an assistant message may carry (llm-provider §3, §3.1.4, §3.1.5).

@@ -628,12 +628,12 @@ def _wire_to_assistant_message(content: list[Any], *, lenient_args: bool) -> Ass
                 blocks.append(TextBlock(text=text))
         elif kind == "thinking":
             signature = entry.get("signature")
-            # Anthropic signs every thinking block, and the send side reads an
-            # unsigned one as another provider's and strips it.
-            if not isinstance(signature, str) or not signature:
-                raise ProviderInvalidResponse("thinking entry has no signature")
+            if signature is not None and not isinstance(signature, str):
+                raise ProviderInvalidResponse("thinking entry has a signature that is not a string")
+            # §3.1.4: the signature is optional, and an empty one is none. The
+            # next send strips the unsigned block as another provider's (§3.1.7).
             blocks.append(
-                ThinkingBlock.model_validate({"text": entry.get("thinking"), "signature": signature})
+                ThinkingBlock.model_validate({"text": entry.get("thinking"), "signature": signature or None})
             )
         elif kind == "redacted_thinking":
             blocks.append(RedactedThinkingBlock.model_validate({"data": entry.get("data")}))
