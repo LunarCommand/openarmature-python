@@ -156,6 +156,8 @@ separate PR. Update:
 - `pyproject.toml`: `version = "0.7.0"`
 - `src/openarmature/__init__.py`: `__version__ = "0.7.0"`
 - `tests/test_smoke.py`: the version assertion
+- `uv.lock` and `src/openarmature/AGENTS.md`: the two generated files,
+  updated as in the prep checklist above
 - `CHANGELOG.md`: refresh the date if it drifted from today
 
 Commit as `chore(release): v0.7.0`, open a PR, and merge once CI is
@@ -195,6 +197,8 @@ bug, then update:
 - `pyproject.toml`: `version = "0.7.0rc2"`
 - `src/openarmature/__init__.py`: `__version__ = "0.7.0rc2"`
 - `tests/test_smoke.py`: the version assertion
+- `uv.lock` and `src/openarmature/AGENTS.md`: the two generated files,
+  updated as in the prep checklist above
 
 Commit as `chore(release): v0.7.0-rc2`, open a PR, and merge once
 CI is green. Then from a freshly-pulled `main`:

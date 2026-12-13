@@ -959,7 +959,7 @@ wheels = [
 
 [[package]]
 name = "openarmature"
-version = "0.17.0"
+version = "0.18.0rc1"
 source = { editable = "." }
 default-groups = ["dev", "docs", "examples", "observability"]
 dependencies = [
