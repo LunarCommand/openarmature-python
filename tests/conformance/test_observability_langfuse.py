@@ -166,13 +166,11 @@ _LANGFUSE_FIXTURES = frozenset(
         "130-langfuse-token-budget-warning-level",
         "155-langfuse-token-budget-exceeded-flag-on-failure",
         "156-langfuse-token-budget-under-budget-flag-false",
-        # 148 (proposal 0101): the Generation's FIXED `usage` record omits a
-        # counter the provider did not report, unlike the Embedding's open
-        # `usageDetails` map (140) where absence is naturally expressible. The
-        # `usage` comparator here iterates the EXPECTED keys, so declining to
-        # declare `input` asserts nothing; the case's two invariants carry the
-        # omission claim, and both are implemented in
-        # `_assert_generation_usage_omission`, which `_assert_trace` calls.
+        # 148 (proposal 0101): the Generation's `usageDetails` omits a counter
+        # the provider did not report. `usageDetails_absent_keys` asserts the
+        # omission, and the case's two invariants assert it again; both are
+        # implemented in `_assert_generation_usage_omission`, which
+        # `_assert_trace` calls.
         "148-langfuse-generation-usage-omits-input-on-null-counter",
         # 134 (proposal 0084): the Langfuse Generation parent resolves by the same
         # chain-aware §5.5 rule as the OTel span parent -- both the nested
@@ -2894,8 +2892,8 @@ _OBSERVATION_DIRECTIVES = frozenset(
         "prompt_entity_link",
         "statusMessage",
         "type",
-        "usage",
-        "usage_absent_keys",
+        "usageDetails",
+        "usageDetails_absent_keys",
         "absent_keys",
     }
 )
@@ -2926,9 +2924,9 @@ def _assert_fields_absent(label: str, record: Any, names: list[str]) -> None:
         assert value is None, f"{label}: {name} MUST be absent; found {value!r}"
 
 
-def _usage_map(usage: Any) -> dict[str, Any]:
-    """The ``usage`` map a generation's usage record renders: its reported
-    counters, and ``{}`` without a record."""
+def _usage_details_map(usage: Any) -> dict[str, Any]:
+    """The ``usageDetails`` map a generation's usage record renders: its
+    reported counters, and ``{}`` without a record."""
     # observability §8.4.3: the generation's usage omits a counter that is not
     # reported.
     if usage is None:
@@ -2982,16 +2980,19 @@ def _assert_observation(
                 f"observation {actual.name!r} modelParameters.{key}: "
                 f"expected {value!r}, got {actual.model_parameters.get(key)!r}"
             )
-    # conformance-adapter §8.4 (proposal 0127 §1.3 / §1.4): `usage` matches by
-    # the keys it names, and `usage_absent_keys` names keys it must lack.
-    usage_map = _usage_map(actual.usage)
-    for key, value in cast("dict[str, Any]", expected.get("usage") or {}).items():
-        assert key in usage_map, f"observation {actual.name!r} usage lacks {key!r}: {usage_map!r}"
+    # conformance-adapter §8.4 (proposal 0127 §1.3 / §1.4): `usageDetails`
+    # matches by the keys it names, and `usageDetails_absent_keys` names keys it
+    # must lack.
+    usage_map = _usage_details_map(actual.usage)
+    for key, value in cast("dict[str, Any]", expected.get("usageDetails") or {}).items():
+        assert key in usage_map, f"observation {actual.name!r} usageDetails lacks {key!r}: {usage_map!r}"
         assert usage_map[key] == value, (
-            f"observation {actual.name!r} usage.{key}: expected {value!r}, got {usage_map[key]!r}"
+            f"observation {actual.name!r} usageDetails.{key}: expected {value!r}, got {usage_map[key]!r}"
         )
-    for key in cast("list[str]", expected.get("usage_absent_keys") or []):
-        assert key not in usage_map, f"observation {actual.name!r} usage carries {key!r}: {usage_map!r}"
+    for key in cast("list[str]", expected.get("usageDetails_absent_keys") or []):
+        assert key not in usage_map, (
+            f"observation {actual.name!r} usageDetails carries {key!r}: {usage_map!r}"
+        )
     _assert_fields_absent(
         f"observation {actual.name!r}", actual, cast("list[str]", expected.get("absent_keys") or [])
     )

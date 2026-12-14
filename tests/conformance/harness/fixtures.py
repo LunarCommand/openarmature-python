@@ -132,8 +132,10 @@ class CaseSpec(BaseModel):
     populate_checkpointer_via_runs: Any = None
     invoke_with: dict[str, Any] | None = None
     caller_correlation_id: str | None = None
-    # observability — mock LLM responses + per-case run config.
-    mock_llm: list[MockResponse] | None = None
+    # observability — mock LLM responses + per-case run config. The mapping
+    # form (conformance-adapter §5.5) mirrors mock_provider; the list form is
+    # shorthand for a mapping with only `responses`.
+    mock_llm: list[MockResponse] | MockProviderConfig | None = None
     # ``int`` = a run-count (fixtures 009 / 011); ``list`` = per-invocation
     # specs for a multi-invocation fixture (proposal 0064 fixture 084 case 5).
     invocations: int | list[dict[str, Any]] | None = None
@@ -262,7 +264,7 @@ class GraphFixture(_ForbidExtras):
     # ``"openai"`` value of ``gen_ai.system`` for OpenAI-compatible
     # providers serving non-OpenAI endpoints (vLLM, LM Studio, …).
     provider: dict[str, Any] | None = None
-    mock_llm: list[MockResponse] | None = None
+    mock_llm: list[MockResponse] | MockProviderConfig | None = None
     caller_global_otel_active: bool | None = None
     # Two shapes:
     # - ``int``: run-count for observability multi-run fixtures (legacy).

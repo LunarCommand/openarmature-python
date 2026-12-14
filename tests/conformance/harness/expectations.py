@@ -82,6 +82,7 @@ class LlmProviderResponseAssertion(_ForbidExtras):
     message: dict[str, Any] | None = None
     finish_reason: str | None = None
     usage: dict[str, Any] | None = None
+    usage_absent_keys: list[str] | None = None
     raw_check: dict[str, Any] | None = None
     # `parsed` was introduced by proposal 0016 — the runtime asserts
     # equality against ``Response.parsed``. Typed as Any | None because
@@ -208,6 +209,8 @@ class ObservabilityExpected(_ForbidExtras):
     detached_trace_count: int | None = None
     # Logs Bridge (fixture 010).
     log_records: list[dict[str, Any]] | None = None
+    # Per-attempt LLM spans by attribute (fixtures 162, 163).
+    llm_spans: list[dict[str, Any]] | None = None
     # Negative assertions used across 005, 008, 010, 011.
     no_global_provider_spans: bool | None = None
     no_openarmature_spans_on_global: bool | None = None
@@ -300,6 +303,11 @@ _OBSERVABILITY_KEYS = frozenset(
         "langfuse_traces",
         # proposal 0067 (fixtures 088-091) GenAI metric observations.
         "metrics",
+        # proposal 0129 (fixtures 162, 163) LLM span attributes. 163 has a case
+        # whose expected block holds only `observers`, which the graph-engine
+        # shape does not declare.
+        "llm_spans",
+        "observers",
     }
 )
 
