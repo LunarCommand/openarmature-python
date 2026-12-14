@@ -40,6 +40,7 @@ from .harness import read_trace
 from .harness.fixture_walk import CALL_LISTS, as_dict, as_dicts, blocks, containers
 from .harness.vocabulary import (
     CASE_MAPPINGS,
+    FORWARDED_PENDING_DEFERRAL,
     FORWARDING_BUILDERS,
     KNOWN_UNREAD_NESTED,
     NESTED_EXTRAS,
@@ -486,6 +487,7 @@ def test_every_forwarded_key_is_a_field_of_its_type() -> None:
     # vocabulary. Dormant fixtures count, as for every recognized key.
     reached: set[str] = set()
     unknown: list[tuple[str, str, str]] = []
+    pending_seen: set[tuple[str, str, str]] = set()
     for _, fixture, path, mapping in _forwarded_blocks():
         reached.add(path)
         model = _forwarded_type(path)
@@ -493,13 +495,39 @@ def test_every_forwarded_key_is_a_field_of_its_type() -> None:
             f"{model.__name__} accepts fields it does not declare"
         )
         fields = {field.alias or name for name, field in model.model_fields.items()}
-        unknown.extend((fixture, path, str(key)) for key in mapping if key not in fields)
+        for key in map(str, mapping):
+            if key in fields:
+                continue
+            if fixture in FORWARDED_PENDING_DEFERRAL.get((path, key), ()):
+                pending_seen.add((path, key, fixture))
+            else:
+                unknown.append((fixture, path, key))
     assert reached == set(NODE_FORWARDED_MAPPINGS), (
         f"no fixture forwards {sorted(set(NODE_FORWARDED_MAPPINGS) - reached)}"
     )
     assert not unknown, "forwarded key(s) the type does not declare:\n" + "\n".join(
         f"  {fixture} at {path} carries {key!r}" for fixture, path, key in sorted(unknown)
     )
+    # A pending entry citing a fixture that does not carry the key is a stale
+    # citation, and the citation is what makes the exemption readable.
+    cited = {
+        (path, key, fixture) for (path, key), names in FORWARDED_PENDING_DEFERRAL.items() for fixture in names
+    }
+    assert cited <= pending_seen, (
+        f"pending entries cite fixtures that do not carry them: {sorted(cited - pending_seen)}"
+    )
+
+
+def test_forwarded_pending_keys_are_still_pending() -> None:
+    # An entry goes stale two ways: the type gains the field, or a named fixture
+    # starts running. Either fails here until the entry is removed.
+    executed = case_level._executed_fixture_ids()
+    for (path, key), fixtures in sorted(FORWARDED_PENDING_DEFERRAL.items()):
+        model = _forwarded_type(path)
+        fields = {field.alias or name for name, field in model.model_fields.items()}
+        assert key not in fields, f"{model.__name__} now declares {key!r}; remove its pending entry"
+        running = sorted(set(fixtures) & executed)
+        assert not running, f"{key!r} at {path} is exempted for {running}, which run"
 
 
 def _calls_unpacking_into(fn: ast.AST, type_name: str) -> bool:

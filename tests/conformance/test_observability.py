@@ -488,6 +488,16 @@ _DEFERRED_FIXTURES: dict[str, str] = {
         "structured_output_path, and the harness lacks the directives the fixture uses"
     ),
     # Proposal 0109 (spec v0.104.0) token-budget failure-path parity.
+    # Proposal 0129 (prompt caching, spec v0.122.0) is not-yet in
+    # conformance.toml.
+    "162-langfuse-cache-usage-keys": (
+        "proposal 0129 not implemented (not-yet): no Langfuse cache usage keys, no long-lifetime "
+        "write count, and no Anthropic mock_llm in this runner"
+    ),
+    "163-llm-prompt-cache-settings": (
+        "proposal 0129 not implemented (not-yet): no prompt_cache setting, no cache_breakpoint "
+        "marker, and no cache-settings attributes or event fields"
+    ),
 }
 
 
@@ -1702,6 +1712,10 @@ async def _run_fixture_028(spec: Mapping[str, Any]) -> None:
         # emission.
         "rejects_reserved_oa_name_implementation_name",
         "rejects_reserved_oa_name_implementation_version",
+        # Proposal 0129 (prompt caching, spec v0.122.0) reserves
+        # ``cache_breakpoints``; the reservation lands with the cache
+        # settings on the observers.
+        "rejects_reserved_oa_name_cache_breakpoints",
     }
     cases = cast("list[dict[str, Any]]", spec["cases"])
     for case in cases:
@@ -6661,7 +6675,7 @@ def _build_simple_llm_graph(
         messages = []
 
     response_schema = cast("dict[str, Any] | None", calls_llm_spec.get("response_schema"))
-    tools = _tools_from_wire_spec(cast("list[dict[str, Any]] | None", calls_llm_spec.get("tools")))
+    tools = _tools_from_spec(cast("list[dict[str, Any]] | None", calls_llm_spec.get("tools")))
     retry = _call_retry_config(cast("dict[str, Any] | None", calls_llm_spec.get("retry")))
 
     async def ask_body(_s: Any) -> dict[str, str]:
@@ -6721,29 +6735,23 @@ def _build_runtime_config(config_spec: Mapping[str, Any] | None) -> RuntimeConfi
     return RuntimeConfig(**fields)
 
 
-def _tools_from_wire_spec(spec: Sequence[Mapping[str, Any]] | None) -> list[Tool] | None:
-    """Build the tools a ``calls_llm.tools`` block declares in the OpenAI wire
-    shape, ``{type: function, function: {name, description, parameters}}``."""
+def _tools_from_spec(spec: Sequence[Mapping[str, Any]] | None) -> list[Tool] | None:
+    """Build the tools a ``calls_llm.tools`` block declares, each written in
+    ``Tool``'s own fields."""
     if not spec:
         return None
     from openarmature.llm import Tool
 
-    tools: list[Tool] = []
-    for entry in spec:
-        assert entry.get("type") == "function", (
-            f"unsupported tool type in calls_llm.tools: {entry.get('type')!r}"
+    # conformance-adapter §5.1: calls_llm.tools is written in llm-provider §4
+    # form. Each key is read by subscript so the read trace records it.
+    return [
+        Tool(
+            name=cast("str", entry["name"]),
+            description=cast("str", entry["description"]),
+            parameters=cast("dict[str, Any]", entry["parameters"]),
         )
-        function = cast("dict[str, Any]", entry["function"])
-        # Tool requires a description and the wire shape does not, so an omitted
-        # one is sent empty.
-        tools.append(
-            Tool(
-                name=cast("str", function["name"]),
-                description=cast("str", function.get("description", "")),
-                parameters=cast("dict[str, Any]", function["parameters"]),
-            )
-        )
-    return tools
+        for entry in spec
+    ]
 
 
 def _require_text_content(role: object, content: object) -> str:

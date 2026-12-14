@@ -78,6 +78,7 @@ RECOGNIZED_DIRECTIVES: frozenset[str] = frozenset(
         "expected_wire_headers",
         "expected_wire_request",
         "expected_wire_request_absent_keys",
+        "expected_wire_request_at",
         "expected_wire_request_count",
         "expected_wire_request_includes",
         "expected_wire_url",
@@ -147,6 +148,10 @@ UNAPPLIED_PENDING_DEFERRAL: dict[str, tuple[str, ...]] = {
     "expected_shared_prefix": ("032-cross-variable-substring-stability",),
     "sequential_invocations": ("049-queryable-observer-lifecycle-drop",),
     "informative": ("048-queryable-observer-async-safety",),
+    "expected_wire_request_at": (
+        "109-anthropic-cache-breakpoints",
+        "118-openai-augmentation-marked-system",
+    ),
 }
 
 # Recognized keys carried only by a case its driver skips, rather than by a
@@ -220,7 +225,6 @@ NESTED_EXTRAS: dict[str, frozenset[str]] = {
             "migrations_run",
             "successful_attempt_index_during_resume",
             # llm-provider.
-            "llm_spans",
             "no_token_events_emitted",
             # Streamed calls (proposals 0062 and 0128); every fixture that
             # declares it is deferred until streaming lands.
@@ -258,6 +262,8 @@ NESTED_EXTRAS: dict[str, frozenset[str]] = {
         {
             "config",
             "expected_wire_request",
+            "expected_wire_request_absent_keys",
+            "expected_wire_request_at",
             "expected_wire_request_count",
             "expected_wire_request_includes",
             "response_schema",
@@ -308,6 +314,7 @@ OPEN_MAPPINGS: dict[str, str] = {
     "expected_backend_state": "keyed by backend name",
     "expected_wire_headers": "HTTP header names",
     "expected_wire_request": "wire request body fields",
+    "expected_wire_request_at": "request body paths, each mapped to the element it names",
     "expected_wire_request_includes": "wire request body fields, matched by the keys it names",
     "initial_state": "state field names, which the case's state schema declares",
     "render_variables": "template variable names",
@@ -496,8 +503,13 @@ NODE_OPEN_MAPPINGS: dict[str, str] = {
     "nodes.*.middleware[].degraded_update": "state field names",
     "nodes.*.per_attempt_behavior[].augment_metadata": "metadata keys the attempt chooses",
     "nodes.*.calls_llm.tools[].parameters": "a JSON Schema for the tool's arguments",
-    "nodes.*.calls_llm.tools[].function.parameters": "a JSON Schema for the tool's arguments",
     "nodes.*.calls_tool.mock_tool.returns": "the tool's return value",
+    # A cache marker is `{ttl?}`. Every marker the corpus puts under calls_llm
+    # is `{}`, which declares no key for the walk to reach, so the position
+    # cannot be registered closed until a fixture writes a `ttl` there.
+    "nodes.*.calls_llm.messages[].cache_breakpoint": "a cache marker, empty in every fixture",
+    "nodes.*.calls_llm.messages[].content[].cache_breakpoint": "a cache marker, empty in every fixture",
+    "nodes.*.calls_llm.tools[].cache_breakpoint": "a cache marker, empty in every fixture",
     "nodes.*.fan_out.instance_middleware[].degraded_update": "state field names",
     "nodes.*.parallel_branches.branches.*.augment_metadata": "metadata keys the branch chooses",
     "nodes.*.parallel_branches.branches.*.augment_metadata_from_outer_item": (
@@ -571,10 +583,10 @@ NODE_MAPPINGS: dict[str, MappingVocabulary] = {
     "nodes.*.retry_middleware": MappingVocabulary(extras=frozenset({"classifier", "max_attempts"})),
     "nodes.*.then_drop_for_current_invocation": MappingVocabulary(extras=frozenset({"observer_name"})),
     "nodes.*.calls_llm.messages[]": MappingVocabulary(
-        extras=frozenset({"content", "content_repeat", "role", "tool_call_id"})
+        extras=frozenset({"cache_breakpoint", "content", "content_repeat", "role", "tool_call_id"})
     ),
     "nodes.*.calls_llm.messages[].content[]": MappingVocabulary(
-        extras=frozenset({"detail", "media_type", "source", "text", "type"})
+        extras=frozenset({"cache_breakpoint", "detail", "media_type", "source", "text", "type"})
     ),
     "nodes.*.calls_llm.messages[].content[].source": MappingVocabulary(
         extras=frozenset({"base64_data_synthetic", "type"})
@@ -592,10 +604,7 @@ NODE_MAPPINGS: dict[str, MappingVocabulary] = {
     ),
     "nodes.*.calls_llm.retry.reask": MappingVocabulary(extras=frozenset({"template"})),
     "nodes.*.calls_llm.tools[]": MappingVocabulary(
-        extras=frozenset({"description", "function", "name", "parameters", "type"})
-    ),
-    "nodes.*.calls_llm.tools[].function": MappingVocabulary(
-        extras=frozenset({"description", "name", "parameters"})
+        extras=frozenset({"cache_breakpoint", "description", "name", "parameters"})
     ),
     "nodes.*.calls_llm_from_wrapper.messages[]": MappingVocabulary(extras=frozenset({"content", "role"})),
     "nodes.*.calls_tool.mock_tool": MappingVocabulary(("tests.conformance.harness.directives.MockToolSpec",)),
@@ -626,6 +635,18 @@ NODE_FORWARDED_MAPPINGS: dict[str, str] = {
     "nodes.*.calls_embed.config": "openarmature.retrieval.EmbeddingRuntimeConfig",
     "nodes.*.calls_llm.config": "openarmature.llm.response.RuntimeConfig",
     "nodes.*.calls_rerank.config": "openarmature.retrieval.RerankRuntimeConfig",
+}
+
+# Forwarded keys the engine type does not declare yet, keyed by `(path, key)` to
+# the fixtures carrying them. Every fixture named must be held back from running
+# and the type must still lack the field, so an entry fails as soon as the field
+# lands or a named fixture runs.
+FORWARDED_PENDING_DEFERRAL: dict[tuple[str, str], tuple[str, ...]] = {
+    # Proposal 0129: RuntimeConfig.prompt_cache.
+    ("nodes.*.calls_llm.config", "prompt_cache"): (
+        "162-langfuse-cache-usage-keys",
+        "163-llm-prompt-cache-settings",
+    ),
 }
 
 # The runner functions that hand each forwarded mapping to its type, held both

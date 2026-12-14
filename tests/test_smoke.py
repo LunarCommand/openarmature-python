@@ -10,7 +10,7 @@ import openarmature
 
 def test_package_versions() -> None:
     assert openarmature.__version__ == "0.18.0"
-    assert openarmature.__spec_version__ == "0.121.0"
+    assert openarmature.__spec_version__ == "0.122.0"
 
 
 def test_spec_version_matches_pyproject() -> None:
