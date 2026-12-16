@@ -848,6 +848,8 @@ async def _drive_llm_span_with_cached_tokens(
     *,
     cached_tokens: int | None,
     cache_creation_tokens: int | None = None,
+    cache_creation_long_ttl_tokens: int | None = None,
+    disable_genai_semconv: bool = False,
 ) -> dict[str, Any]:
     """Drive the OTel observer through a per-attempt LlmRetryAttemptEvent
     carrying the supplied cache-stat fields on the event's Usage
@@ -861,7 +863,9 @@ async def _drive_llm_span_with_cached_tokens(
     from tests._helpers.typed_event import make_retry_attempt_event
 
     exporter = InMemorySpanExporter()
-    observer = OTelObserver(span_processor=SimpleSpanProcessor(exporter))
+    observer = OTelObserver(
+        span_processor=SimpleSpanProcessor(exporter), disable_genai_semconv=disable_genai_semconv
+    )
     token = _set_invocation_id("inv-cache")
     try:
         await observer(
@@ -872,6 +876,7 @@ async def _drive_llm_span_with_cached_tokens(
                     total_tokens=105,
                     cached_tokens=cached_tokens,
                     cache_creation_tokens=cache_creation_tokens,
+                    cache_creation_long_ttl_tokens=cache_creation_long_ttl_tokens,
                 ),
             )
         )
@@ -910,12 +915,42 @@ async def test_llm_span_omits_cache_attribute_when_provider_silent() -> None:
 
 
 async def test_llm_span_emits_cache_creation_attribute_when_payload_carries_it() -> None:
-    # The OpenAI-compatible mapping never sources cache_creation_tokens
-    # (per spec §8.1.2), but the observer side honors the field when
-    # any future provider populates it.
     attrs = await _drive_llm_span_with_cached_tokens(cached_tokens=20, cache_creation_tokens=5)
     assert attrs.get("openarmature.llm.cache_read.input_tokens") == 20
     assert attrs.get("openarmature.llm.cache_creation.input_tokens") == 5
+    assert "openarmature.llm.cache_creation.long_ttl.input_tokens" not in attrs
+
+
+async def test_llm_span_emits_long_ttl_cache_creation_attribute() -> None:
+    # Proposal 0129 §5.5.3.1: the long-lifetime part of the cache writes, set
+    # only when reported. A reported zero is set.
+    attrs = await _drive_llm_span_with_cached_tokens(
+        cached_tokens=20, cache_creation_tokens=5, cache_creation_long_ttl_tokens=3
+    )
+    assert attrs.get("openarmature.llm.cache_creation.long_ttl.input_tokens") == 3
+    zero = await _drive_llm_span_with_cached_tokens(
+        cached_tokens=20, cache_creation_tokens=5, cache_creation_long_ttl_tokens=0
+    )
+    assert zero.get("openarmature.llm.cache_creation.long_ttl.input_tokens") == 0
+
+
+async def test_llm_span_cache_attributes_follow_the_genai_semconv_opt_out() -> None:
+    # §5.5.3.1: the three cache attributes are suppressed with the GenAI
+    # semconv set. The baseline usage attribute is not, so the span still
+    # carries the call's usage and the absence below is the opt-out's doing.
+    attrs = await _drive_llm_span_with_cached_tokens(
+        cached_tokens=20,
+        cache_creation_tokens=5,
+        cache_creation_long_ttl_tokens=3,
+        disable_genai_semconv=True,
+    )
+    assert attrs.get("openarmature.llm.usage.prompt_tokens") == 100
+    for name in (
+        "openarmature.llm.cache_read.input_tokens",
+        "openarmature.llm.cache_creation.input_tokens",
+        "openarmature.llm.cache_creation.long_ttl.input_tokens",
+    ):
+        assert name not in attrs, f"{name} emitted under disable_genai_semconv"
 
 
 async def test_llm_span_duration_matches_typed_event_latency() -> None:

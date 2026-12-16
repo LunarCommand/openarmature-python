@@ -224,6 +224,17 @@ def _promoted_user_id(metadata: Mapping[str, Any]) -> str | None:
     return str(value) if value is not None else None
 
 
+def _remainder(whole: int | None, *parts: int | None) -> int | None:
+    """``whole`` less each reported part, or ``None`` when ``whole`` is not
+    reported or the result is negative."""
+    # observability §8.4.3: a counter that is not reported subtracts nothing,
+    # and a key whose subtraction comes out negative is omitted.
+    if whole is None:
+        return None
+    rest = whole - sum(part for part in parts if part is not None)
+    return rest if rest >= 0 else None
+
+
 def _subgraph_identity_at(event: object, depth: int) -> str:
     """Return the compiled-subgraph identity for the wrapper at the
     given 1-based namespace depth, or the empty string when no
@@ -2536,19 +2547,27 @@ class LangfuseObserver:
         return metadata
 
     def _usage_from_typed_event(self, event: LlmCompletionEvent | LlmFailedEvent) -> LangfuseUsage | None:
-        """Map the typed event's Usage onto the Langfuse Usage record.
+        """Map the typed event's Usage onto the Generation's usage map.
         Returns None when no usage was reported."""
-        # Spec observability §8.4.3 (Langfuse usage mapping).
+        # Spec observability §8.4.3: Langfuse prices each key as its own bucket,
+        # so `input` leaves out cache reads and writes and `input_cache_creation`
+        # leaves out the long-lifetime writes. `total` is the provider's total.
         usage = event.usage
         if usage is None:
             return None
-        if usage.prompt_tokens is None and usage.completion_tokens is None and usage.total_tokens is None:
-            return None
-        return LangfuseUsage(
-            input=usage.prompt_tokens,
+        record = LangfuseUsage(
+            input=_remainder(usage.prompt_tokens, usage.cached_tokens, usage.cache_creation_tokens),
             output=usage.completion_tokens,
             total=usage.total_tokens,
+            input_cache_read=usage.cached_tokens,
+            input_cache_creation=_remainder(
+                usage.cache_creation_tokens, usage.cache_creation_long_ttl_tokens
+            ),
+            input_cache_creation_1h=usage.cache_creation_long_ttl_tokens,
         )
+        if all(value is None for value in vars(record).values()):
+            return None
+        return record
 
     def _resolve_prompt_link_from_typed_event(self, event: LlmCompletionEvent | LlmFailedEvent) -> Any:
         """Case discrimination on the typed event's active_prompt

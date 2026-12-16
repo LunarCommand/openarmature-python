@@ -420,15 +420,7 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
 
         usage_raw = payload.get("usage")
         if isinstance(usage_raw, dict):
-            usage_wire = cast("dict[str, Any]", usage_raw)
-            prompt = nonneg_int(usage_wire.get("input_tokens"), field="input_tokens", source="llm provider")
-            completion = nonneg_int(
-                usage_wire.get("output_tokens"), field="output_tokens", source="llm provider"
-            )
-            # §8.2.2: the total is derived, and is null when either addend is
-            # unreported rather than the surviving one.
-            total = prompt + completion if prompt is not None and completion is not None else None
-            usage = Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total)
+            usage = _wire_to_usage(cast("dict[str, Any]", usage_raw))
         else:
             usage = Usage(prompt_tokens=None, completion_tokens=None, total_tokens=None)
 
@@ -712,6 +704,41 @@ def _parse_coerced(
     except StructuredOutputInvalid as exc:
         exc.output_content = output_content
         raise
+
+
+_CACHE_COUNTERS = (
+    ("cache_read_input_tokens", "cached_tokens"),
+    ("cache_creation_input_tokens", "cache_creation_tokens"),
+)
+
+
+def _wire_to_usage(wire: dict[str, Any]) -> Usage:
+    """Map an Anthropic ``usage`` object onto ``Usage``."""
+    # llm-provider §8.2.2: prompt_tokens is Anthropic's total input, the
+    # uncached count plus both cache counters. A cache counter missing or null
+    # adds nothing; one present but malformed makes prompt_tokens, and so
+    # total_tokens, not reported (§7 Malformed usage counter), while the other
+    # counters stand. A derived total is null when either addend is.
+    source = "llm provider"
+    prompt = nonneg_int(wire.get("input_tokens"), field="input_tokens", source=source)
+    completion = nonneg_int(wire.get("output_tokens"), field="output_tokens", source=source)
+    cache_fields: dict[str, int | None] = {}
+    for wire_key, field in _CACHE_COUNTERS:
+        value = wire.get(wire_key)
+        if value is None:
+            continue
+        count = nonneg_int(value, field=wire_key, source=source)
+        cache_fields[field] = count
+        prompt = prompt + count if prompt is not None and count is not None else None
+    creation = wire.get("cache_creation")
+    if isinstance(creation, dict):
+        long_ttl = cast("dict[str, Any]", creation).get("ephemeral_1h_input_tokens")
+        if long_ttl is not None:
+            cache_fields["cache_creation_long_ttl_tokens"] = nonneg_int(
+                long_ttl, field="ephemeral_1h_input_tokens", source=source
+            )
+    total = prompt + completion if prompt is not None and completion is not None else None
+    return Usage(prompt_tokens=prompt, completion_tokens=completion, total_tokens=total, **cache_fields)
 
 
 def _wire_to_tool_call(entry: dict[str, Any], *, lenient_args: bool) -> ToolCall:

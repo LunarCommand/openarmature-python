@@ -202,6 +202,24 @@ def _classify_isolation(client: Any, public_key: str, accept_shared_provider: bo
     return ISOLATION_SHARED_ACCEPTED if accept_shared_provider else ISOLATION_LEAKED
 
 
+_GENERATION_USAGE_KEYS = (
+    "input",
+    "output",
+    "total",
+    "input_cache_read",
+    "input_cache_creation",
+    "input_cache_creation_1h",
+)
+
+
+def _generation_usage_details(usage: LangfuseUsage) -> dict[str, int]:
+    """The SDK's ``usage_details`` map for a Generation: each key the record
+    carries."""
+    # observability §8.4.3: the Generation's usage goes out as usageDetails,
+    # never the deprecated `usage`, and omits each key that is not reported.
+    return {key: value for key in _GENERATION_USAGE_KEYS if (value := getattr(usage, key)) is not None}
+
+
 class _SpanHandle:
     """Wraps a langfuse LangfuseSpan / LangfuseGeneration to satisfy
     :class:`LangfuseSpanHandle` / :class:`LangfuseGenerationHandle`.
@@ -232,17 +250,8 @@ class _SpanHandle:
             elif key == "level":
                 kwargs["level"] = value
             elif key == "usage":
-                # Translate our LangfuseUsage record to v4's
-                # usage_details dict shape. v4 expects integers.
                 if isinstance(value, LangfuseUsage):
-                    usage_details: dict[str, int] = {}
-                    if value.input is not None:
-                        usage_details["input"] = value.input
-                    if value.output is not None:
-                        usage_details["output"] = value.output
-                    if value.total is not None:
-                        usage_details["total"] = value.total
-                    kwargs["usage_details"] = usage_details
+                    kwargs["usage_details"] = _generation_usage_details(value)
             elif key == "output":
                 kwargs["output"] = value
             elif key == "input":
@@ -604,17 +613,8 @@ class LangfuseSDKAdapter:
             "output": output,
             "prompt": prompt,
         }
-        # v4 expects usage_details (Dict[str, int]); translate from
-        # our LangfuseUsage record.
         if usage is not None:
-            usage_details: dict[str, int] = {}
-            if usage.input is not None:
-                usage_details["input"] = usage.input
-            if usage.output is not None:
-                usage_details["output"] = usage.output
-            if usage.total is not None:
-                usage_details["total"] = usage.total
-            extra_kwargs["usage_details"] = usage_details
+            extra_kwargs["usage_details"] = _generation_usage_details(usage)
         if start_time is not None:
             # v4's public ``start_observation`` does NOT accept a
             # ``start_time`` kwarg — only the internal OTel tracer

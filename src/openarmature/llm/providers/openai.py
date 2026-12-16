@@ -583,24 +583,24 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         usage_wire_raw = payload.get("usage")
         if isinstance(usage_wire_raw, dict):
             usage_wire = cast("dict[str, Any]", usage_wire_raw)
-            # cached_tokens sources from
-            # usage.prompt_tokens_details.cached_tokens per spec §8.1.2; vLLM
-            # and other OpenAI-compatible servers that surface implicit-cache
-            # stats follow the same nesting. Defaults to None when
-            # prompt_tokens_details is absent or when the nested cached_tokens
-            # key is missing (preserves the absent-vs-reported-zero
-            # distinction). cache_creation_tokens stays None -- OpenAI-compatible
-            # providers do not report a discrete cache-creation count here.
+            # §8.1.2: cached_tokens and cache_creation_tokens come from
+            # usage.prompt_tokens_details.cached_tokens and .cache_write_tokens;
+            # vLLM and other OpenAI-compatible servers that report cache stats
+            # use the same nesting. Each is absent when its nested key is, so
+            # absent stays distinct from a reported zero. prompt_tokens maps
+            # unchanged, since OpenAI's count already includes both, and
+            # cache_creation_long_ttl_tokens stays absent: Chat Completions does
+            # not split cache writes by lifetime.
             prompt_tokens_details_raw = usage_wire.get("prompt_tokens_details")
             prompt_tokens_details: dict[str, Any] | None = (
                 cast("dict[str, Any]", prompt_tokens_details_raw)
                 if isinstance(prompt_tokens_details_raw, dict)
                 else None
             )
-            # Conditional set: only pass cached_tokens when the wire reports the
+            # Conditional set: only pass a cache field when the wire reports its
             # nested key, so pydantic tracks it as "set" only then and
             # model_dump(exclude_unset=True) omits it when the provider didn't
-            # report it. A reported-but-malformed cached_tokens is set to None
+            # report it. A reported-but-malformed count is set to None
             # (reported as null), distinct from absent (not in the kwargs).
             usage_kwargs: dict[str, Any] = {
                 "prompt_tokens": nonneg_int(
@@ -613,10 +613,14 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
                     usage_wire.get("total_tokens"), field="total_tokens", source="llm provider"
                 ),
             }
-            if prompt_tokens_details is not None and "cached_tokens" in prompt_tokens_details:
-                usage_kwargs["cached_tokens"] = nonneg_int(
-                    prompt_tokens_details["cached_tokens"], field="cached_tokens", source="llm provider"
-                )
+            for wire_key, field in (
+                ("cached_tokens", "cached_tokens"),
+                ("cache_write_tokens", "cache_creation_tokens"),
+            ):
+                if prompt_tokens_details is not None and wire_key in prompt_tokens_details:
+                    usage_kwargs[field] = nonneg_int(
+                        prompt_tokens_details[wire_key], field=wire_key, source="llm provider"
+                    )
             usage = Usage(**usage_kwargs)
         else:
             usage = Usage(

@@ -188,10 +188,8 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "108-anthropic-prompt-cache-setting": "prompt caching not implemented (0129)",
     "109-anthropic-cache-breakpoints": "prompt caching not implemented (0129)",
     "110-anthropic-cache-breakpoint-limit": "prompt caching not implemented (0129)",
-    "111-anthropic-cache-usage": "prompt-cache usage not implemented (0129)",
     "112-openai-prompt-cache-options": "prompt caching not implemented (0129)",
     "113-openai-cache-breakpoints": "prompt caching not implemented (0129)",
-    "114-openai-cache-write-usage": "prompt-cache usage not implemented (0129)",
     "115-gemini-prompt-cache-sends-nothing": "Gemini provider not implemented (0038 not-yet)",
     "116-anthropic-managed-cache-control": "prompt caching not implemented (0129)",
     "117-openai-managed-prompt-cache-options": "prompt caching not implemented (0129)",
@@ -226,6 +224,17 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
     ),
     ("083-openai-refusal-finish-reason", "streamed_null_refusal_leaves_content_and_stop"): (
         "streamed refusal; streaming not implemented (0062)"
+    ),
+    # Proposal 0129's cache usage: the streamed merge needs streaming, and the
+    # first 114 case's call sets prompt_cache and a cache_breakpoint marker.
+    ("111-anthropic-cache-usage", "streamed_usage_from_message_start"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("111-anthropic-cache-usage", "streamed_null_delta_counters_replace_nothing"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("114-openai-cache-write-usage", "cache_read_and_write_reported"): (
+        "prompt_cache and cache_breakpoint not implemented (0129)"
     ),
 }
 
@@ -624,6 +633,13 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
         assert actual_usage == expected_usage, (
             f"usage mismatch: actual={actual_usage}, expected={expected_usage}"
         )
+    # conformance-adapter §8.4: an absent field and one recorded as null are the
+    # same state. A name that is not a Usage field fails, so a misspelled key
+    # cannot pass as absent.
+    for key in cast("list[str]", expected.get("usage_absent_keys") or []):
+        fields = actual.usage.model_dump()
+        assert key in fields, f"usage_absent_keys names {key!r}, which is not a Usage field"
+        assert fields[key] is None, f"usage.{key} MUST be absent; found {fields[key]!r}"
     raw_check = cast("Mapping[str, Any] | None", expected.get("raw_check"))
     if raw_check:
         unread = set(raw_check) - {"required_keys", "equals"}

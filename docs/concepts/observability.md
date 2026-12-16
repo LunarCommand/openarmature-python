@@ -763,7 +763,16 @@ tools). Emitted alongside the OA namespace:
   `frequency_penalty` / `presence_penalty` / `stop_sequences`:
   only emitted for fields the caller actually set; absence on
   the span means "not supplied," distinct from a zero value.
-- `gen_ai.usage.input_tokens` / `output_tokens`: token counts.
+- `gen_ai.usage.input_tokens` / `output_tokens`: token counts. The
+  input count includes tokens read from or written to a prompt cache.
+- `openarmature.llm.cache_read.input_tokens`,
+  `openarmature.llm.cache_creation.input_tokens` and
+  `openarmature.llm.cache_creation.long_ttl.input_tokens`: the
+  prompt-cache reads, the cache writes, and the part of the writes
+  made with the long cache lifetime. Each is emitted only when the
+  provider reported it, and `0` is a reported zero. They use the
+  OpenArmature namespace because the matching `gen_ai.*` names are
+  not yet stable, and they switch off with the rest of this set.
 - `gen_ai.response.finish_reasons`: single-element string array.
 - `gen_ai.response.id`: when the provider returns one.
 
@@ -1276,9 +1285,17 @@ for a runnable demo.
   (spec §8.5).
 - **Generation fields.** LLM calls become Generation observations
   with `model`, `model_parameters` (the `gen_ai.request.*` request
-  parameters lifted by inclusion per §8.4.3), `usage` (input /
-  output / total tokens), and `metadata.finish_reason` /
-  `system` / `response_model` / `response_id`.
+  parameters lifted by inclusion per §8.4.3), `usageDetails`, and
+  `metadata.finish_reason` / `system` / `response_model` /
+  `response_id`.
+- **Generation usage.** Langfuse prices each `usageDetails` key as
+  its own bucket, so prompt-cache tokens get keys of their own and
+  `input` leaves them out: `input_cache_read` for cache reads,
+  `input_cache_creation` for cache writes, and
+  `input_cache_creation_1h` for writes made with the long cache
+  lifetime, which only the Anthropic provider reports. `output` and
+  `total` are the provider's counts. A key is left out when the
+  provider didn't report its count.
 - **Generation parent.** A Generation sits under the calling node's
   Span observation when the node's body makes the call. A call made by
   the node's middleware sits under the nearest fan-out instance or

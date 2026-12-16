@@ -32,7 +32,7 @@ import pytest
 from pydantic import SecretStr
 
 from openarmature.graph import END, BranchSpec, ExplicitMapping, GraphBuilder
-from openarmature.llm import OpenAIProvider
+from openarmature.llm import AnthropicProvider, OpenAIProvider, TextBlock
 from openarmature.llm.response import RuntimeConfig
 from openarmature.observability.correlation import current_invocation_id
 from openarmature.observability.diagnostics import event_name_of as _event_name_of
@@ -77,7 +77,7 @@ from .harness.langfuse_real_client import (
 )
 from .harness.subgraph_placement import resolve_subgraphs
 from .harness.wire import match_by_named_keys
-from .test_observability import _reset_otel_global_tracer_provider
+from .test_observability import _assert_llm_spans, _reset_otel_global_tracer_provider
 
 CONFORMANCE_DIR = (
     Path(__file__).resolve().parents[2] / "openarmature-spec" / "spec" / "observability" / "conformance"
@@ -199,6 +199,10 @@ _LANGFUSE_FIXTURES = frozenset(
         # plus the ungated opt-out; the five non-capable suppress-floor cases are
         # recognized skips, and one case is deferred by name below.
         "158-langfuse-payload-leak-fail-closed",
+        # 162 (proposal 0129): the Generation's cache usage keys, beside the LLM
+        # span's cache counts. Its Anthropic cases serve the mapping form of
+        # `mock_llm`, and `llm_spans` composes an OTel observer.
+        "162-langfuse-cache-usage-keys",
     }
 )
 
@@ -220,6 +224,9 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
         "building rerank node construction here as a side effect of an isolation change "
         "is how unexercised harness code gets in, so it rides the retrieval fixture "
         "cluster that 150 / 151 also wait on"
+    ),
+    ("162-langfuse-cache-usage-keys", "openai_long_ttl_request_not_split"): (
+        "the call sets prompt_cache and a cache_breakpoint marker; not implemented (0129)"
     ),
 }
 
@@ -511,6 +518,41 @@ def _build_mock_llm_handler(responses: list[dict[str, Any]]) -> httpx.MockTransp
     return httpx.MockTransport(_handler)
 
 
+_LlmProvider = OpenAIProvider | AnthropicProvider
+
+# The keys of `mock_llm`'s mapping form this harness applies. `capabilities`
+# is left out until a fixture on this runner sets it.
+_MOCK_LLM_MAPPING_KEYS = frozenset({"mapping", "responses"})
+
+
+def _build_mock_llm_provider(case: Mapping[str, Any]) -> _LlmProvider | None:
+    """The provider bound to the case's ``mock_llm`` responses, or None when
+    the case has none."""
+    # conformance-adapter §5.5: the list form serves the §8.1 OpenAI-compatible
+    # mapping; the mapping form's `mapping` names the §8 mapping its responses
+    # are written in.
+    mock = case.get("mock_llm")
+    if not mock:
+        return None
+    mapping: str | None = None
+    if isinstance(mock, Mapping):
+        mock_spec = cast("Mapping[str, Any]", mock)
+        unread = sorted(set(mock_spec) - _MOCK_LLM_MAPPING_KEYS)
+        assert not unread, f"mock_llm carries keys this harness does not apply: {unread}"
+        mapping = cast("str | None", mock_spec.get("mapping"))
+        responses = cast("list[dict[str, Any]]", mock_spec["responses"])
+    else:
+        responses = cast("list[dict[str, Any]]", mock)
+    transport = _build_mock_llm_handler(responses)
+    model = _resolve_llm_model(case)
+    if mapping == "anthropic":
+        return AnthropicProvider(
+            model=model, api_key=SecretStr("test"), base_url="http://mock-llm.test", transport=transport
+        )
+    assert mapping is None, f"mock_llm names a mapping this harness does not build: {mapping!r}"
+    return OpenAIProvider(base_url="http://mock-llm.test", model=model, api_key="test", transport=transport)
+
+
 # ---------------------------------------------------------------------------
 # Mock prompt backend (fixture 024)
 # ---------------------------------------------------------------------------
@@ -751,7 +793,7 @@ def _patch_unsupported_directives(spec: Mapping[str, Any]) -> None:
 def _compile_subgraphs(
     spec: Mapping[str, Any],
     *,
-    provider: OpenAIProvider | None = None,
+    provider: _LlmProvider | None = None,
     prompt_manager: PromptManager | None = None,
     render_variables: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -828,7 +870,7 @@ def _infer_state_fields_from_nodes(nodes_spec: dict[str, Any]) -> dict[str, dict
 def _build_inner_subgraph_with_llm(
     spec: Mapping[str, Any],
     *,
-    provider: OpenAIProvider,
+    provider: _LlmProvider,
     prompt_manager: PromptManager | None,
     render_variables: dict[str, Any],
 ) -> Any:
@@ -881,7 +923,7 @@ _FIXTURE_039 = "039-nested-lineage-augmentation"
 def _build_039_graph(
     case: Mapping[str, Any],
     *,
-    provider: OpenAIProvider | None,
+    provider: _LlmProvider | None,
     prompt_manager: PromptManager | None,
 ) -> tuple[Any, Any]:
     """Dispatch a 039 case to its hand-built graph; return (graph, factory)."""
@@ -913,7 +955,7 @@ def _make_039_inner_seed_extractor(outer_item_field: str, seed_field: str, seed_
 def _build_039_case1(
     case: Mapping[str, Any],
     *,
-    provider: OpenAIProvider | None,
+    provider: _LlmProvider | None,
     prompt_manager: PromptManager | None,
 ) -> tuple[Any, Any]:
     # Case 1: fan-out inside a fan-out instance. The inner fan-out
@@ -982,7 +1024,7 @@ def _build_039_case1(
 def _build_039_case2(
     case: Mapping[str, Any],
     *,
-    provider: OpenAIProvider | None,
+    provider: _LlmProvider | None,
     prompt_manager: PromptManager | None,
 ) -> tuple[Any, Any]:
     # Case 2: parallel-branches NODE inside a fan-out instance. Only the `probe`
@@ -1062,7 +1104,7 @@ def _build_039_case2(
 def _build_039_case3(
     case: Mapping[str, Any],
     *,
-    provider: OpenAIProvider | None,
+    provider: _LlmProvider | None,
     prompt_manager: PromptManager | None,
 ) -> tuple[Any, Any]:
     # Case 3: the entry node is a subgraph node that descends into a serial subgraph
@@ -1246,17 +1288,8 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
     # key absent from an observation's expected metadata must be absent in the
     # actual); other fixtures keep the established subset semantics.
     _AUGMENT_KEYS_UNDER_TEST.set(_collect_augment_keys(case) if fixture_stem == _FIXTURE_039 else frozenset())
-    # ---- Mock LLM transport (if the graph has an LLM call)
-    mock_responses = cast("list[dict[str, Any]] | None", case.get("mock_llm"))
-    transport = _build_mock_llm_handler(mock_responses) if mock_responses else None
-    provider: OpenAIProvider | None = None
-    if transport is not None:
-        provider = OpenAIProvider(
-            base_url="http://mock-llm.test",
-            model=_resolve_llm_model(case),
-            api_key="test",
-            transport=transport,
-        )
+    # ---- Mock LLM provider (if the graph has an LLM call)
+    provider = _build_mock_llm_provider(case)
 
     # ---- Prompt backend (fixture 024)
     prompt_manager: PromptManager | None = None
@@ -1395,6 +1428,22 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
     client = InMemoryLangfuseClient()
     observer = LangfuseObserver(client=client, **observer_kwargs)
     graph.attach_observer(observer)
+    # conformance-adapter §6.3: a case asserting `llm_spans` runs with an OTel
+    # observer composed beside the Langfuse one.
+    expected = cast("dict[str, Any]", case.get("expected") or {})
+    span_exporter: Any = None
+    otel_observer: Any = None
+    if "llm_spans" in expected:
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: PLC0415
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: PLC0415
+            InMemorySpanExporter,
+        )
+
+        from openarmature.observability.otel.observer import OTelObserver  # noqa: PLC0415
+
+        span_exporter = InMemorySpanExporter()
+        otel_observer = OTelObserver(span_processor=SimpleSpanProcessor(span_exporter))
+        graph.attach_observer(otel_observer)
 
     # ---- Run
     correlation_id = cast("str | None", case.get("caller_correlation_id"))
@@ -1449,12 +1498,17 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
     await graph.drain()
     if provider is not None:
         await provider.aclose()
+    if otel_observer is not None:
+        otel_observer.shutdown()
 
     # ---- Assert
+    if span_exporter is not None:
+        _assert_llm_spans(
+            span_exporter.get_finished_spans(), cast("list[dict[str, Any]]", expected["llm_spans"])
+        )
     # Single-trace fixtures use ``langfuse_trace:``; detached / multi-trace
     # fixtures use ``langfuse_traces:`` (a list). Branch on which the
     # fixture supplies.
-    expected = cast("dict[str, Any]", case["expected"])
     expected_invariants = cast("dict[str, Any]", expected.get("invariants") or {})
     if "langfuse_traces" in expected:
         _assert_multi_traces(client, expected, expected_invariants)
@@ -2227,7 +2281,7 @@ def _build_node_body(
     *,
     node_name: str,
     node_spec: dict[str, Any],
-    provider: OpenAIProvider | None,
+    provider: _LlmProvider | None,
     prompt_manager: PromptManager | None,
     render_variables: dict[str, Any],
 ) -> Any:
@@ -2338,7 +2392,13 @@ def _build_node_body(
                 config=_runtime_config_from_spec(config_spec),
                 response_schema=response_schema,
             )
-        return {stores_in: response.message.content or ""}
+        # conformance-adapter §5.1: the field holds the response content. The
+        # Anthropic mapping returns it as blocks, so a string field takes their
+        # text.
+        content = response.message.content
+        if not isinstance(content, str):
+            content = "".join(block.text for block in content if isinstance(block, TextBlock))
+        return {stores_in: content or ""}
 
     return _llm_node
 
@@ -2780,6 +2840,7 @@ _EXPECTED_DIRECTIVES = frozenset(
         "langfuse_trace",
         "langfuse_trace_absent_keys",
         "langfuse_traces",
+        "llm_spans",
     }
 )
 
@@ -2908,7 +2969,6 @@ _LANGFUSE_FIELD_ATTRS: dict[str, str] = {
     "sessionId": "session_id",
     "model": "model",
     "prompt_entity_link": "prompt_entity_link",
-    "usage": "usage",
 }
 
 
@@ -2917,11 +2977,31 @@ def _assert_fields_absent(label: str, record: Any, names: list[str]) -> None:
     # conformance-adapter §8.4 (proposal 0127 §1.4 / §1.5): an unset field and
     # one recorded as null are the same state, so either counts as absent.
     for name in names:
+        if name in _UNRECORDED_FIELDS:
+            continue
         assert name in _LANGFUSE_FIELD_ATTRS, (
             f"{label}: absent_keys names {name!r}, which this harness does not map"
         )
         value = getattr(record, _LANGFUSE_FIELD_ATTRS[name])
         assert value is None, f"{label}: {name} MUST be absent; found {value!r}"
+
+
+# Fields the in-memory client has no slot for, so a named absence holds by
+# construction and is a negative control here. `usage` is the deprecated
+# Generation usage field: the client records the Generation's usage map, which
+# goes out as `usageDetails`, and the SDK adapter's unit tests check the SDK is
+# never passed `usage`.
+_UNRECORDED_FIELDS = frozenset({"usage"})
+
+# observability §8.4.3: the keys a Generation's usage map can carry.
+_GENERATION_USAGE_KEYS = (
+    "input",
+    "output",
+    "total",
+    "input_cache_read",
+    "input_cache_creation",
+    "input_cache_creation_1h",
+)
 
 
 def _usage_details_map(usage: Any) -> dict[str, Any]:
@@ -2931,7 +3011,7 @@ def _usage_details_map(usage: Any) -> dict[str, Any]:
     # reported.
     if usage is None:
         return {}
-    figures = {"input": usage.input, "output": usage.output, "total": usage.total}
+    figures = {key: getattr(usage, key) for key in _GENERATION_USAGE_KEYS}
     return {key: value for key, value in figures.items() if value is not None}
 
 

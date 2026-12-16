@@ -638,14 +638,15 @@ NODE_FORWARDED_MAPPINGS: dict[str, str] = {
 }
 
 # Forwarded keys the engine type does not declare yet, keyed by `(path, key)` to
-# the fixtures carrying them. Every fixture named must be held back from running
-# and the type must still lack the field, so an entry fails as soon as the field
-# lands or a named fixture runs.
-FORWARDED_PENDING_DEFERRAL: dict[tuple[str, str], tuple[str, ...]] = {
+# the `(fixture, case)` pairs carrying them; a case of None names every case of
+# a fixture deferred whole. Each case named must be held back from running and
+# the type must still lack the field, so an entry fails as soon as the field
+# lands or a named case runs.
+FORWARDED_PENDING_DEFERRAL: dict[tuple[str, str], tuple[tuple[str, str | None], ...]] = {
     # Proposal 0129: RuntimeConfig.prompt_cache.
     ("nodes.*.calls_llm.config", "prompt_cache"): (
-        "162-langfuse-cache-usage-keys",
-        "163-llm-prompt-cache-settings",
+        ("162-langfuse-cache-usage-keys", "openai_long_ttl_request_not_split"),
+        ("163-llm-prompt-cache-settings", None),
     ),
 }
 
@@ -678,12 +679,13 @@ NODE_MAPPING_ALIASES: dict[str, str] = {
 # a new unread key fails, and an entry that stops being unread -- because the key
 # was wired, or the fixture stopped running -- fails until it is removed.
 KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
-    # llm-provider: only the streamed cases of 078, 083 and 086 declare these,
-    # and they wait for streaming (proposal 0062).
+    # llm-provider: only the streamed cases of 078, 083, 086 and 111 declare
+    # these, and they wait for streaming (proposal 0062).
     ("call", "stream"): (
         "078-managed-anthropic-stream-reject",
         "083-openai-refusal-finish-reason",
         "086-anthropic-stream-thinking",
+        "111-anthropic-cache-usage",
     ),
     ("expected", "token_events"): (
         "078-managed-anthropic-stream-reject",
@@ -744,6 +746,9 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
     # and that case waits for the sessions capability (proposal 0020).
     ("invocations[]", "initial_state"): ("084-langfuse-session-user-promotion",),
     ("invocations[]", "session_id"): ("084-langfuse-session-user-promotion",),
+    # observability: only 162's long-lifetime case marks a message, and it waits
+    # for the cache_breakpoint marker (proposal 0129).
+    ("nodes.*.calls_llm.messages[]", "cache_breakpoint"): ("162-langfuse-cache-usage-keys",),
     # observability: 010's driver logs every message at INFO and reads only the
     # message.
     ("nodes.*.emits_log", "level"): ("010-otel-log-correlation",),
