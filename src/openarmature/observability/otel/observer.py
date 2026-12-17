@@ -1790,22 +1790,24 @@ class OTelObserver:
                 span.set_attribute("openarmature.llm.usage.completion_tokens", usage.completion_tokens)
             if usage.total_tokens is not None:
                 span.set_attribute("openarmature.llm.usage.total_tokens", usage.total_tokens)
-            # Proposal 0047 §5.5.3.1 cache attributes. Absent (None)
-            # means the provider didn't report; 0 is "reported miss"
-            # and distinct from absent.
-            if usage.cached_tokens is not None:
-                span.set_attribute("openarmature.llm.cache_read.input_tokens", usage.cached_tokens)
-            if usage.cache_creation_tokens is not None:
-                span.set_attribute(
-                    "openarmature.llm.cache_creation.input_tokens",
-                    usage.cache_creation_tokens,
-                )
         if not self.disable_genai_semconv:
             if usage is not None:
                 if usage.prompt_tokens is not None:
                     span.set_attribute("gen_ai.usage.input_tokens", usage.prompt_tokens)
                 if usage.completion_tokens is not None:
                     span.set_attribute("gen_ai.usage.output_tokens", usage.completion_tokens)
+                # §5.5.3.1: each cache attribute is emitted only when its count
+                # was reported (0 included), and follows the semconv opt-out.
+                for attr, count in (
+                    ("openarmature.llm.cache_read.input_tokens", usage.cached_tokens),
+                    ("openarmature.llm.cache_creation.input_tokens", usage.cache_creation_tokens),
+                    (
+                        "openarmature.llm.cache_creation.long_ttl.input_tokens",
+                        usage.cache_creation_long_ttl_tokens,
+                    ),
+                ):
+                    if count is not None:
+                        span.set_attribute(attr, count)
             if event.finish_reason is not None:
                 span.set_attribute("gen_ai.response.finish_reasons", [event.finish_reason])
             if event.response_id is not None:

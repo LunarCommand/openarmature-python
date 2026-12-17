@@ -415,6 +415,33 @@ async def test_adapter_against_real_langfuse_cloud() -> None:
         (LangfuseUsage(input=None, output=5, total=15), {"output": 5, "total": 15}),
         (LangfuseUsage(input=7, output=5, total=15), {"input": 7, "output": 5, "total": 15}),
         (LangfuseUsage(input=0, output=5, total=15), {"input": 0, "output": 5, "total": 15}),
+        # 0129: the cache buckets ride the same map, and a reported zero renders.
+        (
+            LangfuseUsage(input=100, output=5, total=1005, input_cache_read=600, input_cache_creation=300),
+            {"input": 100, "output": 5, "total": 1005, "input_cache_read": 600, "input_cache_creation": 300},
+        ),
+        (
+            LangfuseUsage(
+                input=20,
+                output=5,
+                total=1525,
+                input_cache_read=1000,
+                input_cache_creation=200,
+                input_cache_creation_1h=300,
+            ),
+            {
+                "input": 20,
+                "output": 5,
+                "total": 1525,
+                "input_cache_read": 1000,
+                "input_cache_creation": 200,
+                "input_cache_creation_1h": 300,
+            },
+        ),
+        (
+            LangfuseUsage(input=1000, output=5, total=1005, input_cache_read=0, input_cache_creation=0),
+            {"input": 1000, "output": 5, "total": 1005, "input_cache_read": 0, "input_cache_creation": 0},
+        ),
     ],
 )
 def test_generation_usage_details_omit_unreported_counters(
@@ -447,6 +474,51 @@ def test_generation_usage_details_omit_unreported_counters(
     assert captured["usage_details"] == expected, (
         f"usage_details must carry exactly the reported counters; got {captured.get('usage_details')!r}"
     )
+    # observability §8.4.3: never the deprecated `usage` field. The conformance
+    # fixture's `absent_keys: [usage]` cannot see this, since the in-memory
+    # client has no slot for that field.
+    assert "usage" not in captured
+
+
+def test_generation_update_sends_usage_as_usage_details(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A Generation's usage usually arrives on the handle at completion, which is
+    # the other path into the SDK. It carries the same map, cache buckets
+    # included, and never the deprecated `usage` field.
+    adapter = LangfuseSDKAdapter(_dummy_client())
+    updates: dict[str, Any] = {}
+
+    def _capture(**_kwargs: Any) -> Any:
+        def _update(**kwargs: Any) -> None:
+            updates.update(kwargs)
+
+        def _noop(**_kwargs: Any) -> None:
+            return None
+
+        return SimpleNamespace(id="obs-1", update=_update, end=_noop)
+
+    monkeypatch.setattr(adapter, "_start_observation", _capture)
+    handle = adapter.generation(trace_id="tr-1", name="openarmature.llm.complete")
+    handle.update(
+        usage=LangfuseUsage(
+            input=20,
+            output=5,
+            total=1525,
+            input_cache_read=1000,
+            input_cache_creation=200,
+            input_cache_creation_1h=300,
+        )
+    )
+
+    assert updates == {
+        "usage_details": {
+            "input": 20,
+            "output": 5,
+            "total": 1525,
+            "input_cache_read": 1000,
+            "input_cache_creation": 200,
+            "input_cache_creation_1h": 300,
+        }
+    }
 
 
 def test_adapter_span_routes_back_dated_calls_via_otel_tracer(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -465,16 +465,18 @@ def test_every_node_level_mapping_is_placed() -> None:
     )
 
 
-def _forwarded_blocks() -> Iterator[tuple[str, str, str, dict[str, Any]]]:
-    """`(capability, fixture, path, mapping)` for each forwarded node mapping."""
+def _forwarded_blocks() -> Iterator[tuple[str, str, str, str, dict[str, Any]]]:
+    """`(capability, fixture, case, path, mapping)` for each forwarded node mapping."""
     for capability, fixture, doc in case_level._fixture_docs():  # noqa: SLF001
-        for position, _, block in blocks(doc):
+        for position, where, block in blocks(doc):
             if position != "nodes.*" and position not in NODE_MAPPINGS:
                 continue
+            # A block's location starts with the name of the case holding it.
+            case = where.partition(".")[0]
             for key, value in block.items():
                 path = f"{position}.{key}"
                 if path in NODE_FORWARDED_MAPPINGS and (mapping := as_dict(value)) is not None:
-                    yield capability, fixture, path, mapping
+                    yield capability, fixture, case, path, mapping
 
 
 def _forwarded_type(path: str) -> type[BaseModel]:
@@ -486,9 +488,9 @@ def test_every_forwarded_key_is_a_field_of_its_type() -> None:
     # The type rejects a field it does not declare, so its fields are the
     # vocabulary. Dormant fixtures count, as for every recognized key.
     reached: set[str] = set()
-    unknown: list[tuple[str, str, str]] = []
-    pending_seen: set[tuple[str, str, str]] = set()
-    for _, fixture, path, mapping in _forwarded_blocks():
+    unknown: list[tuple[str, str, str, str]] = []
+    pending_seen: set[tuple[str, str, str, str | None]] = set()
+    for _, fixture, case, path, mapping in _forwarded_blocks():
         reached.add(path)
         model = _forwarded_type(path)
         assert model.model_config.get("extra") == "forbid", (
@@ -498,35 +500,57 @@ def test_every_forwarded_key_is_a_field_of_its_type() -> None:
         for key in map(str, mapping):
             if key in fields:
                 continue
-            if fixture in FORWARDED_PENDING_DEFERRAL.get((path, key), ()):
-                pending_seen.add((path, key, fixture))
+            named = FORWARDED_PENDING_DEFERRAL.get((path, key), ())
+            if (fixture, case) in named:
+                pending_seen.add((path, key, fixture, case))
+            elif (fixture, None) in named:
+                pending_seen.add((path, key, fixture, None))
             else:
-                unknown.append((fixture, path, key))
+                unknown.append((fixture, case, path, key))
     assert reached == set(NODE_FORWARDED_MAPPINGS), (
         f"no fixture forwards {sorted(set(NODE_FORWARDED_MAPPINGS) - reached)}"
     )
     assert not unknown, "forwarded key(s) the type does not declare:\n" + "\n".join(
-        f"  {fixture} at {path} carries {key!r}" for fixture, path, key in sorted(unknown)
+        f"  {fixture}::{case} at {path} carries {key!r}" for fixture, case, path, key in sorted(unknown)
     )
-    # A pending entry citing a fixture that does not carry the key is a stale
+    # A pending entry citing a case that does not carry the key is a stale
     # citation, and the citation is what makes the exemption readable.
     cited = {
-        (path, key, fixture) for (path, key), names in FORWARDED_PENDING_DEFERRAL.items() for fixture in names
+        (path, key, fixture, case)
+        for (path, key), named in FORWARDED_PENDING_DEFERRAL.items()
+        for fixture, case in named
     }
-    assert cited <= pending_seen, (
-        f"pending entries cite fixtures that do not carry them: {sorted(cited - pending_seen)}"
-    )
+    stale = cited - pending_seen
+    assert not stale, f"pending entries cite cases that do not carry them: {sorted(stale, key=str)}"
+
+
+def _deferred_case_ids() -> set[tuple[str, str]]:
+    """Every `(fixture, case)` a runner holds back by name while its fixture runs."""
+    # A runner without a case table defers no case by name. A renamed table
+    # reads as empty here, which makes the check below stricter, not looser.
+    held: set[tuple[str, str]] = set()
+    for name, _, _ in case_level._COLLECTORS:  # noqa: SLF001
+        module = importlib.import_module(f".{name}", __package__)
+        held |= set(cast("dict[tuple[str, str], str]", getattr(module, "_DEFERRED_CASES", {})))
+    return held
 
 
 def test_forwarded_pending_keys_are_still_pending() -> None:
-    # An entry goes stale two ways: the type gains the field, or a named fixture
-    # starts running. Either fails here until the entry is removed.
+    # An entry goes stale two ways: the type gains the field, or a named case
+    # starts running. Either fails here until the entry is removed. A case runs
+    # when its fixture runs and no runner holds the case back by name; a None
+    # case names a fixture deferred whole.
     executed = case_level._executed_fixture_ids()
-    for (path, key), fixtures in sorted(FORWARDED_PENDING_DEFERRAL.items()):
+    deferred_cases = _deferred_case_ids()
+    for (path, key), named in sorted(FORWARDED_PENDING_DEFERRAL.items()):
         model = _forwarded_type(path)
         fields = {field.alias or name for name, field in model.model_fields.items()}
         assert key not in fields, f"{model.__name__} now declares {key!r}; remove its pending entry"
-        running = sorted(set(fixtures) & executed)
+        running = sorted(
+            (fixture, case)
+            for fixture, case in named
+            if fixture in executed and (case is None or (fixture, case) not in deferred_cases)
+        )
         assert not running, f"{key!r} at {path} is exempted for {running}, which run"
 
 
@@ -575,7 +599,7 @@ def test_every_builder_of_a_forwarded_type_is_declared() -> None:
     fixture_owners = case_level._fixture_owners()  # noqa: SLF001
     executed = case_level._executed_fixture_ids()  # noqa: SLF001
     runners: dict[str, set[str]] = defaultdict(set)
-    for capability, fixture, path, _ in _forwarded_blocks():
+    for capability, fixture, _, path, _ in _forwarded_blocks():
         if fixture in executed:
             runners[path] |= owners[capability] | fixture_owners.get(fixture, frozenset())
     assert set(runners) == set(NODE_FORWARDED_MAPPINGS), (

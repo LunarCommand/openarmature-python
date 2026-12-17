@@ -488,12 +488,7 @@ _DEFERRED_FIXTURES: dict[str, str] = {
         "structured_output_path, and the harness lacks the directives the fixture uses"
     ),
     # Proposal 0109 (spec v0.104.0) token-budget failure-path parity.
-    # Proposal 0129 (prompt caching, spec v0.122.0) is not-yet in
-    # conformance.toml.
-    "162-langfuse-cache-usage-keys": (
-        "proposal 0129 not implemented (not-yet): no Langfuse cache usage keys, no long-lifetime "
-        "write count, and no Anthropic mock_llm in this runner"
-    ),
+    # Proposal 0129 (prompt caching, spec v0.122.0).
     "163-llm-prompt-cache-settings": (
         "proposal 0129 not implemented (not-yet): no prompt_cache setting, no cache_breakpoint "
         "marker, and no cache-settings attributes or event fields"
@@ -545,6 +540,9 @@ _LANGFUSE_HARNESS_FIXTURES: frozenset[str] = frozenset(
         # 158 (proposals 0116 / 0117 / 0118): the payload-leak arms, driven by the
         # same isolation runner in the sibling harness.
         "158-langfuse-payload-leak-fail-closed",
+        # 162 (proposal 0129): the Generation's cache usage keys beside the LLM
+        # span's cache counts, driven by the sibling harness's generic runner.
+        "162-langfuse-cache-usage-keys",
     }
 )
 
@@ -5683,8 +5681,15 @@ def _usage_details_map(usage: Any) -> dict[str, Any]:
     # observation with no usage record carries Langfuse's default empty map.
     if usage is None:
         return {}
-    figures = {"input": usage.input, "output": usage.output, "total": usage.total}
-    figures["searchUnits"] = usage.search_units
+    figures = {
+        "input": usage.input,
+        "output": usage.output,
+        "total": usage.total,
+        "input_cache_read": usage.input_cache_read,
+        "input_cache_creation": usage.input_cache_creation,
+        "input_cache_creation_1h": usage.input_cache_creation_1h,
+        "searchUnits": usage.search_units,
+    }
     return {key: value for key, value in figures.items() if value is not None}
 
 

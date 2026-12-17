@@ -6,9 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). The
 
 ## [Unreleased]
 
+### Added
+
+- **Prompt-cache usage** (llm-provider §6, §8.1.2, §8.2.2 and observability §5.5.3.1, §8.4.3, proposal 0129). `Usage` gains `cache_creation_long_ttl_tokens`, the part of `cache_creation_tokens` written with the long cache lifetime. `AnthropicProvider` fills it from `cache_creation.ephemeral_1h_input_tokens`, and `OpenAIProvider` leaves it empty, since Chat Completions does not split cache writes by lifetime. The OTel LLM span carries it as `openarmature.llm.cache_creation.long_ttl.input_tokens`. A Langfuse Generation's `usageDetails` gains `input_cache_read`, `input_cache_creation` and `input_cache_creation_1h`, the keys Langfuse prices cache reads and writes by. Fixtures 111, 114 and 162 run, except 111's two streamed cases and the case in each of 114 and 162 that sets `prompt_cache`.
+
 ### Changed
 
-- **Pinned spec advances v0.121.0 to v0.122.0**, which adds proposal 0129 (prompt caching across providers). `conformance.toml` records 0129 as `not-yet`, and its new fixtures are deferred until the work each one checks lands.
+- **Pinned spec advances v0.121.0 to v0.122.0**, which adds proposal 0129 (prompt caching across providers). Its new fixtures are deferred until the work each one checks lands.
+
+- **`AnthropicProvider` counts cache tokens in `prompt_tokens`** (llm-provider §8.2.2). `prompt_tokens` is now `input_tokens` plus `cache_read_input_tokens` plus `cache_creation_input_tokens`, Anthropic's whole input, as it already was on OpenAI. `cached_tokens` and `cache_creation_tokens` now report the two cache counters. A call that reads or writes the cache reports a higher `prompt_tokens` and `total_tokens` than before, and so does everything built on them: token-budget checks, the `gen_ai.usage.input_tokens` span attribute and the token usage metric. A cache counter that is present but malformed leaves `prompt_tokens` and `total_tokens` unreported.
+
+- **`OpenAIProvider` reports cache writes** (llm-provider §8.1.2). `cache_creation_tokens` now comes from `usage.prompt_tokens_details.cache_write_tokens`. It is absent when the response does not carry that count, and `0` when it reports zero.
+
+- **A Langfuse Generation's `input` leaves out cache tokens** (observability §8.4.3). Langfuse prices each `usageDetails` key as its own bucket, so `input` is now `prompt_tokens` less the cache reads and writes, which have keys of their own. `total` is still the provider's total. A key whose count was not reported, or whose subtraction comes out negative, is left out.
+
+### Fixed
+
+- **The cache span attributes follow `disable_genai_semconv`** (observability §5.5.3.1). `openarmature.llm.cache_read.input_tokens` and `openarmature.llm.cache_creation.input_tokens` were emitted even with the GenAI semantic-convention set switched off. They are now left out with it, as is the new long-lifetime attribute.
 
 ## [0.18.0] - 2026-12-12
 

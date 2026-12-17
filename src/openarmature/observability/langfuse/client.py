@@ -51,11 +51,17 @@ ISOLATION_SHARED_ACCEPTED = "shared_accepted"
 
 @dataclass
 class LangfuseUsage:
-    """Langfuse Generation `usage` record. Field names match Langfuse SDK."""
+    """An observation's Langfuse ``usageDetails`` map. Each field is one key,
+    named as Langfuse names it, and ``None`` leaves that key out."""
 
     input: int | None = None
     output: int | None = None
     total: int | None = None
+    # observability §8.4.3: a Generation's cache buckets, each priced apart
+    # from `input`. None when the bucket is omitted.
+    input_cache_read: int | None = None
+    input_cache_creation: int | None = None
+    input_cache_creation_1h: int | None = None
     # Rerank observability (proposal 0060, observability §8.4.7): Langfuse's
     # usageDetails is an open-shape map, and the OA convention adds a
     # `searchUnits` figure for the Retriever observation. Modeled here as a

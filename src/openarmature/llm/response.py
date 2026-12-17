@@ -41,18 +41,28 @@ ParsedValue = dict[str, Any] | BaseModel | None
 FinishReason = Literal["stop", "length", "tool_calls", "content_filter", "error"]
 
 
-# Cache-stat fields (cached_tokens / cache_creation_tokens) are
-# optional and default to None. The absent-vs-reported-zero distinction
-# is observable: None means the provider did not report the field; 0
-# means the provider reported the field with value zero (a "reported
-# miss"). Each per-provider wire-format mapping documents which fields
-# it sources.
+# Spec: llm-provider §6 `usage`. The cache fields keep absent and reported
+# zero apart: None means the provider did not report the count, 0 that it
+# reported zero. Each §8.X mapping documents the wire field it reads.
 class Usage(BaseModel):
     """Token-accounting record.
 
-    Each field is a non-negative integer or ``None``. If the provider
-    does not report token counts, ``prompt_tokens`` / ``completion_tokens``
-    / ``total_tokens`` MUST be ``None``.
+    Each field is a non-negative integer or ``None``. ``prompt_tokens``,
+    ``completion_tokens`` and ``total_tokens`` are all ``None`` when the
+    provider does not report token counts.
+
+    ``prompt_tokens`` counts every input token the call sent, including
+    tokens read from a prompt cache and tokens written to one. The cache
+    fields break out parts of it:
+
+    - ``cached_tokens``: input tokens read from a prompt cache.
+    - ``cache_creation_tokens``: input tokens written to the cache during
+      the call.
+    - ``cache_creation_long_ttl_tokens``: the part of
+      ``cache_creation_tokens`` written with the long cache lifetime.
+
+    A cache field is ``None`` when the provider does not report that count,
+    and ``0`` when it reports zero.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -60,19 +70,9 @@ class Usage(BaseModel):
     prompt_tokens: int | None = Field(ge=0)
     completion_tokens: int | None = Field(ge=0)
     total_tokens: int | None = Field(ge=0)
-    # The count of input tokens that hit a prefix cache, sourced from
-    # the provider's response. Absent (None) when the provider does
-    # not report cache statistics; set to 0 when the provider reports
-    # zero cache-hit tokens. Each wire-format mapping documents the
-    # provider response field this value is sourced from.
     cached_tokens: int | None = Field(default=None, ge=0)
-    # The count of input tokens written to the cache during the call.
-    # Populated primarily by providers with explicit cache-control
-    # surfaces that report a discrete cache-creation count alongside
-    # cache reads. Absent (None) for providers that only report
-    # implicit cache reads (the §8.1 OpenAI-compat mapping leaves this
-    # field absent).
     cache_creation_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_long_ttl_tokens: int | None = Field(default=None, ge=0)
 
 
 class Response(BaseModel):
