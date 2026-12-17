@@ -85,8 +85,10 @@ Don't append that reply to a conversation you will send again: the next
 `complete()` rejects an assistant message with no content and no tool
 calls.
 
-**System messages** go to the request's top-level `system` field, and
-**tool results** travel as `tool_result` blocks inside a user message.
+**System messages** go to the request's top-level `system` field,
+joined in order with a blank line between them when there are several,
+and **tool results** travel as `tool_result` blocks inside a user
+message.
 You build the conversation the same way as for any provider; the
 mapping happens on the wire.
 
@@ -251,6 +253,9 @@ is sent as written.
 ## Not supported yet
 
 - **Streaming.** Calls are atomic.
+- **Prompt caching settings.** The provider accepts
+  `RuntimeConfig.prompt_cache` and `cache_breakpoint` markers, and sends
+  nothing for them yet.
 - **`disable_parallel_tool_use` and `is_error`.** The first belongs
   inside the request's `tool_choice`, which is reserved, and the second
   on a `tool_result` block, which `ToolMessage` has no field for, so

@@ -47,7 +47,7 @@ from ..errors import (
     StructuredOutputInvalid,
 )
 from ..messages import AssistantMessage, Message, Tool, ToolChoice, UserMessage, _assistant_text
-from ..provider import validate_message_list, validate_tool_choice, validate_tools
+from ..provider import validate_message_list, validate_prompt_cache, validate_tool_choice, validate_tools
 from ..response import Response, RuntimeConfig, Usage
 from ._common import _normalize_response_schema, _schema_not_honored
 
@@ -271,6 +271,11 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             # so the name-membership check sees a structurally valid
             # tools list.
             validate_tool_choice(tool_choice, tools)
+            # A per-attempt override is part of the call, so a malformed one is
+            # rejected here too, before the first attempt sends anything.
+            validate_prompt_cache(config)
+            for override in getattr(retry, "per_attempt_override", None) or ():
+                validate_prompt_cache(override)
             schema_dict, schema_class = _normalize_response_schema(response_schema)
             plan = self._plan_structured_output(messages, schema_dict, tools=tools, tool_choice=tool_choice)
             stop_sent = False
@@ -453,13 +458,13 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             return base, frozenset()
         override = overrides[min(attempt - 1, len(overrides) - 1)]
         base_or_empty = base if base is not None else RuntimeConfig()
-        # exclude_none (not exclude_unset): a None override field inherits the
-        # base per §6 null-skip, rather than an explicit None clobbering it.
+        # A None override field, set or not, inherits the base per §6 null-skip,
+        # rather than an explicit None clobbering it.
         #
         # `extras` is handled separately because it is the one field whose
-        # default is not None: an empty container survives `exclude_none`, so
-        # leaving it in the dump would clear the caller's vendor knobs on any
-        # override that never mentioned them.
+        # default is not None: an empty container passes the None filter, so
+        # taking it as-is would clear the caller's vendor knobs on any override
+        # that never mentioned them.
         #
         # §7.1: "Undeclared extras (§6) merge by the same per-key rule." The
         # per-key rule is the one the DECLARED fields follow, and the analogue of
@@ -475,7 +480,15 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         # silently discarding a conflicting extras value. A caller who wants the
         # override to change such a value keeps it in the same channel the base
         # used.
-        update = override.model_dump(exclude_none=True, exclude={"extras"})
+        #
+        # Fields are read as attributes, not dumped: a dump turns a nested record
+        # such as prompt_cache into a plain dict, which model_copy stores without
+        # validating.
+        update: dict[str, Any] = {
+            name: value
+            for name in type(override).model_fields
+            if name != "extras" and (value := getattr(override, name)) is not None
+        }
         update["extras"] = {**base_or_empty.extras, **override.extras}
         # A key present in the base and unmentioned by the override arrived here
         # by inheritance rather than by the caller writing it alongside the

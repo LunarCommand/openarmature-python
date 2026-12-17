@@ -79,6 +79,8 @@ from ..errors import (
 )
 from ..messages import (
     AssistantMessage,
+    CacheBreakpoint,
+    CacheTtl,
     ContentBlock,
     ForceTool,
     ImageBlock,
@@ -93,12 +95,21 @@ from ..messages import (
     _assistant_text,
 )
 from ..provider import strict_mode_supported
-from ..response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage, empty_content_problem
+from ..response import (
+    FinishReason,
+    ParsedValue,
+    PromptCache,
+    Response,
+    RuntimeConfig,
+    Usage,
+    empty_content_problem,
+)
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import (
     _augment_messages_with_schema_directive,
     _canonicalize_dict_keys,
     _parse_and_validate,
+    _schema_directive,
     parse_retry_after,
 )
 
@@ -121,9 +132,10 @@ _VALID_READINESS_PROBES = frozenset({"models", "chat_completions", "both"})
 #
 # The rest are managed only WHEN the mapping produced them, which the call site
 # enforces by filtering to keys present in the built body. A sampling field left
-# None, or response_format off the structured-output path, is unmanaged and an
-# extra of that name rides untouched. `stop` realizes the list-shaped
-# stop_sequences, so it MERGES rather than collides.
+# None, response_format off the structured-output path, or a prompt_cache that
+# produces no prompt_cache_options is unmanaged and an extra of that name rides
+# untouched. `stop` realizes the list-shaped stop_sequences, so it MERGES rather
+# than collides.
 _OPENAI_MANAGED_ARMS: dict[str, ManagedArm] = {
     "model": "reject",
     "messages": "reject",
@@ -136,6 +148,7 @@ _OPENAI_MANAGED_ARMS: dict[str, ManagedArm] = {
     "frequency_penalty": "reject",
     "presence_penalty": "reject",
     "response_format": "reject",
+    "prompt_cache_options": "reject",
     "stop": "merge",
 }
 
@@ -386,7 +399,7 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         # messages MUST NOT be mutated.
         wire_messages: Sequence[Message] = messages
         if schema_dict is not None and fallback:
-            wire_messages = _augment_messages_with_schema_directive(messages, schema_dict)
+            wire_messages = _augment_after_marked_system(messages, schema_dict)
         # §8.1.5: the strict flag the request carries decides the path the
         # call reports, so the body and the path both read this one value.
         # Only the native path sends the flag.
@@ -424,9 +437,11 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
     ) -> dict[str, Any]:
         include_response_format = plan is None or plan.include_response_format
         strict = plan is not None and plan.strict
+        prompt_cache = config.prompt_cache if config is not None else None
+        call_ttl = prompt_cache.ttl if prompt_cache is not None else None
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": [_message_to_wire(m) for m in messages],
+            "messages": [_message_to_wire(m, call_ttl=call_ttl) for m in messages],
         }
         if tools:
             body["tools"] = [_tool_to_wire(t) for t in tools]
@@ -450,6 +465,10 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
                 body["presence_penalty"] = config.presence_penalty
             if config.stop_sequences is not None:
                 body["stop"] = config.stop_sequences
+        if prompt_cache is not None:
+            options = _prompt_cache_options(prompt_cache)
+            if options:
+                body["prompt_cache_options"] = options
         # response_format is omitted entirely on the fallback path —
         # the schema travels in the augmented system message instead. It is
         # set BEFORE the extras reconciliation so it is a managed value the
@@ -760,17 +779,19 @@ def _carries_stop_sequence(stop: Any) -> bool:
     return isinstance(stop, str) or (isinstance(stop, list) and len(cast("list[Any]", stop)) > 0)
 
 
-def _message_to_wire(msg: Message) -> dict[str, Any]:
-    """Request mapping for one message."""
+def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[str, Any]:
+    """Request mapping for one message. ``call_ttl`` is the call's
+    ``prompt_cache.ttl``, the lifetime class of a cache breakpoint with
+    none of its own."""
     # Spec llm-provider §8.1.1.
     if isinstance(msg, SystemMessage):
-        return {"role": "system", "content": msg.content}
+        return {"role": "system", "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl)}
     if isinstance(msg, UserMessage):
         # Dual-shape user content (§8.1.1): string maps directly; a
         # content-block sequence maps to OpenAI's content-array form
         # per §8.1.1.1.
         if isinstance(msg.content, str):
-            return {"role": "user", "content": msg.content}
+            return {"role": "user", "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl)}
         # §3.1.7: signatures are stripped, and an empty text block can only be
         # a signed one, so it carries nothing once stripped and is dropped.
         blocks = [block for block in msg.content if not (isinstance(block, TextBlock) and not block.text)]
@@ -780,25 +801,49 @@ def _message_to_wire(msg: Message) -> dict[str, Any]:
             )
         return {
             "role": "user",
-            "content": [_block_to_wire(block) for block in blocks],
+            "content": _with_breakpoints(
+                [(_block_to_wire(block), block.cache_breakpoint) for block in blocks],
+                msg.cache_breakpoint,
+                call_ttl,
+            ),
         }
     if isinstance(msg, AssistantMessage):
         # §8.1.1 strip-on-send: thinking and redacted-thinking blocks have no
-        # OpenAI wire form, so they are dropped and the text blocks go out as
-        # one string, without their signatures.
-        text = _assistant_text(msg.content)
+        # OpenAI wire form, so they are dropped, and so is an empty signed text
+        # block (§3.1.7). What is left goes out as text, without signatures.
+        texts: list[tuple[str, CacheBreakpoint | None]]
+        if isinstance(msg.content, str):
+            texts = [(msg.content, None)] if msg.content else []
+        else:
+            texts = [
+                (block.text, block.cache_breakpoint)
+                for block in msg.content
+                if isinstance(block, TextBlock) and block.text
+            ]
         # §3.1.7: a message the strip leaves with neither text nor tool calls
         # is rejected before sending rather than sent empty.
-        if not text and not msg.tool_calls:
+        if not texts and not msg.tool_calls:
             raise ProviderInvalidRequest(
                 "assistant message: no content is left once its thinking blocks and "
                 "empty signed text blocks are stripped, and it has no tool calls"
             )
-        # Tool-call-only assistants emit ``"content": null`` on the
-        # wire — that's the OpenAI convention for "no textual reply,
-        # only tool calls." Don't "fix" this to an empty string; the
-        # API rejects empty-string content alongside tool_calls.
-        wire: dict[str, Any] = {"role": "assistant", "content": text or None}
+        # §8.1.1 *Cache breakpoints*: the text joins into one string with no
+        # separator unless a breakpoint lands on the message. Then each text
+        # block is its own part, so a marker on an earlier block stays where it
+        # was put rather than moving to the end of the joined text.
+        lands = bool(texts) and (msg.cache_breakpoint is not None or any(m is not None for _, m in texts))
+        content: str | list[dict[str, Any]] | None
+        if lands:
+            content = _with_breakpoints(
+                [(_text_part(text), marker) for text, marker in texts], msg.cache_breakpoint, call_ttl
+            )
+        else:
+            # Tool-call-only assistants emit ``"content": null`` on the
+            # wire — that's the OpenAI convention for "no textual reply,
+            # only tool calls." Don't "fix" this to an empty string; the
+            # API rejects empty-string content alongside tool_calls.
+            content = "".join(text for text, _ in texts) or None
+        wire: dict[str, Any] = {"role": "assistant", "content": content}
         if msg.tool_calls:
             wire["tool_calls"] = [
                 {
@@ -821,9 +866,87 @@ def _message_to_wire(msg: Message) -> dict[str, Any]:
     # Discriminated union exhausted: msg must be ToolMessage here.
     return {
         "role": "tool",
-        "content": msg.content,
+        "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl),
         "tool_call_id": msg.tool_call_id,
     }
+
+
+# llm-provider §6 *Prompt caching* table: the vendor value of each lifetime class
+# on a breakpoint. The request-level ttl accepts only "30m" (§8.1.1).
+_BREAKPOINT_TTL: dict[str, str] = {"short": "30m", "long": "12h"}
+
+# §3 *Markers on one element*: long beats short, and either beats no class.
+_CLASS_RANK: dict[CacheTtl | None, int] = {None: 0, "short": 1, "long": 2}
+
+
+# §8.1.1 *Prompt caching*: automatic: true and ttl: "long" produce no key, and the
+# mapping sends prompt_cache_options only when some subfield produces one.
+def _prompt_cache_options(prompt_cache: PromptCache) -> dict[str, str]:
+    options: dict[str, str] = {}
+    if prompt_cache.automatic is False:
+        options["mode"] = "explicit"
+    if prompt_cache.ttl == "short":
+        options["ttl"] = _BREAKPOINT_TTL["short"]
+    return options
+
+
+# §3 *Markers on one element*: the markers landing on one part make one
+# breakpoint, carrying the longest class among them. A marker's class is its own
+# ttl, else the call's; with no class at all the breakpoint carries no ttl.
+def _breakpoint(markers: Sequence[CacheBreakpoint], call_ttl: CacheTtl | None) -> dict[str, str]:
+    classes: list[CacheTtl | None] = [m.ttl if m.ttl is not None else call_ttl for m in markers]
+    lifetime = max(classes, key=_CLASS_RANK.__getitem__)
+    breakpoint: dict[str, str] = {"mode": "explicit"}
+    if lifetime is not None:
+        breakpoint["ttl"] = _BREAKPOINT_TTL[lifetime]
+    return breakpoint
+
+
+# §8.1.1 *Cache breakpoints*: each part carries its own block's marker, and the
+# message's marker lands on the last part, after the strip and the drop.
+def _with_breakpoints(
+    parts: Sequence[tuple[dict[str, Any], CacheBreakpoint | None]],
+    message_marker: CacheBreakpoint | None,
+    call_ttl: CacheTtl | None,
+) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    last = len(parts) - 1
+    for idx, (part, marker) in enumerate(parts):
+        markers = [m for m in (marker, message_marker if idx == last else None) if m is not None]
+        out.append({**part, "prompt_cache_breakpoint": _breakpoint(markers, call_ttl)} if markers else part)
+    return out
+
+
+def _text_part(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text}
+
+
+# §8.1.1 *Cache breakpoints*: a marked message whose content is a non-empty string
+# goes out as a one-part array, whatever its role. An unmarked message, or one
+# with empty content, keeps the string form.
+def _string_content(
+    content: str, marker: CacheBreakpoint | None, call_ttl: CacheTtl | None
+) -> str | list[dict[str, Any]]:
+    if marker is None or not content:
+        return content
+    return _with_breakpoints([(_text_part(content), None)], marker, call_ttl)
+
+
+# §8.1.5.1 *Marked system messages*: when the caller marked a system message, the
+# directive goes in a system message of its own directly after the last marked
+# one, so it never extends a marked prefix or comes before one. With none marked,
+# the shared rule applies. The Anthropic mapping has a rule of its own.
+def _augment_after_marked_system(messages: Sequence[Message], schema_dict: dict[str, Any]) -> list[Message]:
+    marked = [
+        idx
+        for idx, msg in enumerate(messages)
+        if isinstance(msg, SystemMessage) and msg.cache_breakpoint is not None
+    ]
+    if not marked:
+        return _augment_messages_with_schema_directive(messages, schema_dict)
+    out = list(messages)
+    out.insert(marked[-1] + 1, SystemMessage(content=_schema_directive(schema_dict)))
+    return out
 
 
 # Spec §8.1.1.1: content-block to OpenAI content-array entry mapping.

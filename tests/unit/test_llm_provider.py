@@ -157,13 +157,24 @@ def test_validate_first_message_must_be_system_or_user() -> None:
         validate_message_list([AssistantMessage(content="hi")])
 
 
-def test_validate_system_message_only_at_first_position() -> None:
+# The list ends on a user turn so the late system message is its only fault.
+# Ending on the system message would let the last-message rule reject it,
+# which is how a case can pass with the late-system check removed.
+def test_validate_system_message_after_another_role_rejected() -> None:
     msgs = [
+        SystemMessage(content="lead"),
         UserMessage(content="hi"),
         SystemMessage(content="surprise"),
+        UserMessage(content="still here"),
     ]
-    with pytest.raises(ProviderInvalidRequest, match="system message MUST be the first"):
+    with pytest.raises(ProviderInvalidRequest, match="system message MUST come before"):
         validate_message_list(msgs)
+
+
+def test_validate_accepts_several_leading_system_messages() -> None:
+    validate_message_list(
+        [SystemMessage(content="one"), SystemMessage(content="two"), UserMessage(content="hi")]
+    )
 
 
 def test_validate_last_message_must_be_user_or_tool() -> None:

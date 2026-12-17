@@ -258,6 +258,42 @@ def check_wire_includes_body(expected: Mapping[str, Any]) -> None:
         )
 
 
+# conformance-adapter §5.16 `expected_wire_request_at`: a path is a top-level
+# member name, then any number of `.name` and `[i]` steps. A name holds no `.`,
+# `[` or `]`, and `i` is a non-negative integer.
+_WIRE_PATH = re.compile(r"([^.\[\]]+)((?:\.[^.\[\]]+|\[\d+\])*)")
+_WIRE_PATH_STEP = re.compile(r"\.([^.\[\]]+)|\[(\d+)\]")
+
+
+def parse_wire_path(key: str) -> tuple[str | int, ...]:
+    """Split an ``expected_wire_request_at`` key into its steps: a member name
+    as a string, an array index as an int."""
+    match = _WIRE_PATH.fullmatch(key)
+    if match is None:
+        raise FixtureSchemaInvalid(f"expected_wire_request_at key {key!r} is not a request body path")
+    steps: list[str | int] = [match.group(1)]
+    for step in _WIRE_PATH_STEP.finditer(match.group(2)):
+        name, index = step.groups()
+        steps.append(name if name is not None else int(index))
+    return tuple(steps)
+
+
+def wire_element_at(body: Mapping[str, Any], steps: tuple[str | int, ...]) -> tuple[bool, Any]:
+    """Read the element a parsed path names. Returns ``(False, None)`` when
+    nothing is there, including when a step meets a value of the wrong kind."""
+    current: Any = body
+    for step in steps:
+        if isinstance(step, str):
+            if not isinstance(current, Mapping) or step not in current:
+                return False, None
+            current = cast("Mapping[str, Any]", current)[step]
+        else:
+            if not isinstance(current, list) or step >= len(cast("list[Any]", current)):
+                return False, None
+            current = cast("list[Any]", current)[step]
+    return True, current
+
+
 def assert_error_carries(exc: BaseException, carries: Mapping[str, Any]) -> None:
     """Introspect attributes of a raised exception against an
     expected-carries block. Supported keys:

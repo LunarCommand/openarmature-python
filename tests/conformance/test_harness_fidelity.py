@@ -416,3 +416,83 @@ def test_a_binding_token_rejects_a_value_its_other_occurrence_does_not_share(
     with pytest.raises(AssertionError, match=match):
         match_wire_includes(actual, expected)
     match_wire_includes({"tools": [{"name": "a"}], "tool_choice": {"name": "a"}}, expected)
+
+
+# conformance-adapter §5.16 `expected_wire_request_at`. Fixture 118 writes only
+# well-formed paths on one request, so the key grammar, the wrong-kind step and
+# the combining and count rules need their own tests.
+@pytest.mark.parametrize("key", ["", "messages[-1]", "messages[", "a..b", ".a", "a[x]", "a]", "a.[0]"])
+def test_an_expected_wire_request_at_key_that_is_not_a_path_is_schema_invalid(key: str) -> None:
+    from .harness.mock_messages import FixtureSchemaInvalid  # noqa: PLC0415
+    from .harness.wire import parse_wire_path  # noqa: PLC0415
+
+    with pytest.raises(FixtureSchemaInvalid):
+        parse_wire_path(key)
+
+
+def test_an_expected_wire_request_at_path_reads_names_and_indexes() -> None:
+    from .harness.wire import parse_wire_path, wire_element_at  # noqa: PLC0415
+
+    body = {"messages": [{"role": "system"}, {"content": [{"text": "x"}]}], "model": "m"}
+    assert parse_wire_path("messages[1].content[0]") == ("messages", 1, "content", 0)
+    assert wire_element_at(body, parse_wire_path("messages[1].content[0].text")) == (True, "x")
+    assert wire_element_at(body, parse_wire_path("messages[0].role")) == (True, "system")
+    # A step on the wrong kind of value, or past the end, finds nothing.
+    assert wire_element_at(body, parse_wire_path("model[0]")) == (False, None)
+    assert wire_element_at(body, parse_wire_path("messages.role")) == (False, None)
+    assert wire_element_at(body, parse_wire_path("messages[2]")) == (False, None)
+    assert wire_element_at(body, parse_wire_path("tools")) == (False, None)
+
+
+def _completion_request(body: dict[str, Any]) -> Any:
+    import httpx  # noqa: PLC0415
+
+    return httpx.Request("POST", "http://mock-llm.test/v1/chat/completions", json=body)
+
+
+@pytest.mark.parametrize(
+    ("call_spec", "sent", "error", "match"),
+    [
+        pytest.param(
+            {"expected_wire_request": {"model": "m"}, "expected_wire_request_at": {"model": "m"}},
+            1,
+            "schema",
+            "expected_wire_request_at",
+            id="beside-exact",
+        ),
+        pytest.param(
+            {"expected_wire_request_at": {"model": "m"}, "expected_wire_request_count": 2},
+            2,
+            "schema",
+            "disagrees",
+            id="count-disagrees",
+        ),
+        pytest.param({"expected_wire_request_at": {"model": "m"}}, 2, "assert", "one request", id="two-sent"),
+        pytest.param({"expected_wire_request_at": {"tools[0]": {}}}, 1, "assert", "nothing at", id="missing"),
+        pytest.param({"expected_wire_request_at": {"model": "other"}}, 1, "assert", "mismatch", id="unequal"),
+    ],
+)
+def test_expected_wire_request_at_rejects(
+    call_spec: dict[str, Any], sent: int, error: str, match: str
+) -> None:
+    from .harness.mock_messages import FixtureSchemaInvalid  # noqa: PLC0415
+    from .test_llm_provider import _assert_wire_expectations  # noqa: PLC0415  # pyright: ignore[reportPrivateUsage]
+
+    captured = [_completion_request({"model": "m", "messages": []}) for _ in range(sent)]
+    exc_type: type[Exception] = FixtureSchemaInvalid if error == "schema" else AssertionError
+    with pytest.raises(exc_type, match=match):
+        _assert_wire_expectations(
+            call_spec=call_spec,
+            captured=captured,
+            wire_count_before=0,
+            path="/v1/chat/completions",
+            bindings={},
+        )
+    passing: dict[str, Any] = {"expected_wire_request_at": {"model": "m", "messages": []}}
+    _assert_wire_expectations(
+        call_spec=passing,
+        captured=captured[:1],
+        wire_count_before=0,
+        path="/v1/chat/completions",
+        bindings={},
+    )

@@ -229,6 +229,10 @@ else:
 
 `SamplingConfig` is a subclass of `RuntimeConfig`, so it splats
 directly into `provider.complete()` without translation.
+`RuntimeConfig`'s `prompt_cache` is not a sampling setting:
+`SamplingConfig` refuses one, and a sidecar key of that name is ignored
+like any other unrecognized key. Set
+[prompt caching](llms.md#prompt-caching) on the call's config.
 `PromptResult.sampling` carries the value verbatim from the source
 `Prompt`; rendering doesn't touch it.
 
@@ -452,6 +456,9 @@ insertion order. Prompt rendering is deterministic by
 construction: same `Prompt` plus same variables produces
 byte-identical `PromptResult.messages` (spec
 [prompt-management §13](https://github.com/LunarCommand/openarmature-spec/blob/main/spec/prompt-management/spec.md#13-determinism)).
+
+To mark where a cached prefix ends, or to set how long cache entries
+live, see [Prompt caching](llms.md#prompt-caching).
 
 Authoring discipline that maximizes APC hit rates is
 out of OA's hands — it's about how you structure the prompts.

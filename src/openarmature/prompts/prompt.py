@@ -27,12 +27,25 @@ from openarmature.llm.response import RuntimeConfig
 # proposal 0033). Subclass rather than alias so the type system
 # distinguishes the two names — a fetch returning
 # ``SamplingConfig | None`` is meaningfully different in signatures
-# from a provider call's ``RuntimeConfig`` argument. The subclass is
-# empty today; future divergence (e.g., fields meaningful for prompts-
-# at-rest but not for direct provider calls) lands on SamplingConfig
-# without touching RuntimeConfig.
+# from a provider call's ``RuntimeConfig`` argument.
+#
+# prompt-management §3: prompt_cache is not a sampling field, so a
+# SamplingConfig leaves it absent. The subclass inherits the field and refuses a
+# value for it.
 class SamplingConfig(RuntimeConfig):
-    """Per-prompt sampling configuration. Shape-compatible with ``RuntimeConfig``."""
+    """Per-prompt sampling configuration. Shape-compatible with ``RuntimeConfig``.
+
+    ``prompt_cache`` is not a sampling setting, so a ``SamplingConfig``
+    refuses one: set prompt caching on the ``RuntimeConfig`` of the call.
+    """
+
+    @model_validator(mode="after")
+    def _check_no_prompt_cache(self) -> SamplingConfig:
+        if self.prompt_cache is not None:
+            raise ValueError(
+                "SamplingConfig: prompt_cache is not a sampling field; set it on the call's config"
+            )
+        return self
 
 
 # Spec prompt-management §3 (proposal 0083): an advisory, observability-only
