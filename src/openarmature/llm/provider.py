@@ -214,7 +214,13 @@ def validate_tools(tools: Sequence[Tool] | None) -> None:
         _check_marker(t.cache_breakpoint, f"tools[{idx}]")
 
 
-_CACHE_TTLS: frozenset[object] = frozenset(get_args(CacheTtl))
+_CACHE_TTLS: frozenset[str] = frozenset(get_args(CacheTtl))
+
+
+# A held ttl can be any value, and a set lookup would raise TypeError on an
+# unhashable one, so a non-string is refused before the lookup.
+def _is_cache_ttl(value: object) -> bool:
+    return isinstance(value, str) and value in _CACHE_TTLS
 
 
 # llm-provider §3 *A malformed marker*: a ttl that is present and not null MUST be
@@ -222,7 +228,7 @@ _CACHE_TTLS: frozenset[object] = frozenset(get_args(CacheTtl))
 def _check_marker(marker: CacheBreakpoint | None, where: str) -> None:
     if marker is None or marker.ttl is None:
         return
-    if marker.ttl not in _CACHE_TTLS:
+    if not _is_cache_ttl(marker.ttl):
         raise ProviderInvalidRequest(
             f"{where}.cache_breakpoint: ttl MUST be 'short' or 'long' (got {marker.ttl!r})"
         )
@@ -254,7 +260,7 @@ def validate_prompt_cache(config: RuntimeConfig | None) -> None:
     if automatic is not None and not isinstance(automatic, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
         raise ProviderInvalidRequest(f"prompt_cache.automatic MUST be a bool (got {automatic!r})")
     ttl = config.prompt_cache.ttl
-    if ttl is not None and ttl not in _CACHE_TTLS:
+    if ttl is not None and not _is_cache_ttl(ttl):
         raise ProviderInvalidRequest(f"prompt_cache.ttl MUST be 'short' or 'long' (got {ttl!r})")
 
 

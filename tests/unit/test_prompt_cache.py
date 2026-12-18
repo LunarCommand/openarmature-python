@@ -156,8 +156,26 @@ def test_an_unknown_subkey_is_refused_at_construction(model: type[BaseModel], ra
 
 @pytest.mark.parametrize(
     "raw",
-    [{"ttl": "medium"}, {"ttl": "SHORT"}, {"automatic": "true"}, {"automatic": 1}, {"automatic": 0}],
-    ids=["ttl-medium", "ttl-uppercase", "automatic-string", "automatic-one", "automatic-zero"],
+    [
+        {"ttl": "medium"},
+        {"ttl": "SHORT"},
+        # Unhashable values: a set lookup on these raises TypeError, not the
+        # request error, so they pin the non-string guard.
+        {"ttl": ["short"]},
+        {"ttl": {"class": "long"}},
+        {"automatic": "true"},
+        {"automatic": 1},
+        {"automatic": 0},
+    ],
+    ids=[
+        "ttl-medium",
+        "ttl-uppercase",
+        "ttl-list",
+        "ttl-dict",
+        "automatic-string",
+        "automatic-one",
+        "automatic-zero",
+    ],
 )
 def test_validate_prompt_cache_rejects_a_malformed_subfield(raw: dict[str, Any]) -> None:
     with pytest.raises(ProviderInvalidRequest, match="prompt_cache"):
@@ -227,6 +245,15 @@ def test_validate_prompt_cache_accepts_no_setting() -> None:
 def test_a_malformed_marker_is_rejected(messages: list[Message]) -> None:
     with pytest.raises(ProviderInvalidRequest, match="cache_breakpoint"):
         validate_message_list(messages)
+
+
+# Unhashable values: a set lookup on these raises TypeError, not the request
+# error, so they pin the non-string guard.
+@pytest.mark.parametrize("ttl", [["short"], {}], ids=["list", "dict"])
+def test_an_unhashable_marker_ttl_is_rejected(ttl: object) -> None:
+    marker = CacheBreakpoint.model_validate({"ttl": ttl})
+    with pytest.raises(ProviderInvalidRequest, match="cache_breakpoint"):
+        validate_message_list([UserMessage(content="u", cache_breakpoint=marker)])
 
 
 def test_a_malformed_tool_marker_is_rejected() -> None:
