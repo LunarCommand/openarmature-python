@@ -148,10 +148,6 @@ UNAPPLIED_PENDING_DEFERRAL: dict[str, tuple[str, ...]] = {
     "expected_shared_prefix": ("032-cross-variable-substring-stability",),
     "sequential_invocations": ("049-queryable-observer-lifecycle-drop",),
     "informative": ("048-queryable-observer-async-safety",),
-    "expected_wire_request_at": (
-        "109-anthropic-cache-breakpoints",
-        "118-openai-augmentation-marked-system",
-    ),
 }
 
 # Recognized keys carried only by a case its driver skips, rather than by a
@@ -642,13 +638,7 @@ NODE_FORWARDED_MAPPINGS: dict[str, str] = {
 # a fixture deferred whole. Each case named must be held back from running and
 # the type must still lack the field, so an entry fails as soon as the field
 # lands or a named case runs.
-FORWARDED_PENDING_DEFERRAL: dict[tuple[str, str], tuple[tuple[str, str | None], ...]] = {
-    # Proposal 0129: RuntimeConfig.prompt_cache.
-    ("nodes.*.calls_llm.config", "prompt_cache"): (
-        ("162-langfuse-cache-usage-keys", "openai_long_ttl_request_not_split"),
-        ("163-llm-prompt-cache-settings", None),
-    ),
-}
+FORWARDED_PENDING_DEFERRAL: dict[tuple[str, str], tuple[tuple[str, str | None], ...]] = {}
 
 # The runner functions that hand each forwarded mapping to its type, held both
 # ways: every function in an owning runner that builds the type from a mapping is
@@ -746,9 +736,6 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
     # and that case waits for the sessions capability (proposal 0020).
     ("invocations[]", "initial_state"): ("084-langfuse-session-user-promotion",),
     ("invocations[]", "session_id"): ("084-langfuse-session-user-promotion",),
-    # observability: only 162's long-lifetime case marks a message, and it waits
-    # for the cache_breakpoint marker (proposal 0129).
-    ("nodes.*.calls_llm.messages[]", "cache_breakpoint"): ("162-langfuse-cache-usage-keys",),
     # observability: 010's driver logs every message at INFO and reads only the
     # message.
     ("nodes.*.emits_log", "level"): ("010-otel-log-correlation",),

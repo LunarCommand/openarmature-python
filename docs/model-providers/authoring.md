@@ -40,6 +40,7 @@ from openarmature.llm import (
     UserMessage,
     classify_http_error,
     validate_message_list,
+    validate_prompt_cache,
     validate_tools,
 )
 
@@ -83,6 +84,7 @@ class MyProvider:
             )
         validate_message_list(messages)
         validate_tools(tools)
+        validate_prompt_cache(config)
 
         body: dict[str, Any] = {
             "model": self.model,
@@ -169,18 +171,23 @@ When you ship a Provider, the following must hold:
 **Boundary validation.**
 
 - [ ] Call `validate_message_list(messages)` to enforce the
-      list-level invariants (non-empty list; `system` is optional
-      but, when present, must be the first message; last must be
-      `user` or `tool`; every `tool_call_id` matches an earlier
-      assistant `ToolCall.id`; no assistant message has empty content
-      and no tool calls).
+      list-level invariants (non-empty list; any `system` messages
+      come before every other role; last must be `user` or `tool`;
+      every `tool_call_id` matches an earlier assistant
+      `ToolCall.id`; no assistant message has empty content and no
+      tool calls; every cache breakpoint's `ttl` is `"short"`,
+      `"long"` or `None`).
 - [ ] If your wire has no form for thinking blocks or text-block
       signatures, drop them before sending, along with any empty
       `TextBlock` that only carried a signature. When that leaves an
       assistant message with no text and no tool calls, raise
       `ProviderInvalidRequest` rather than sending an empty turn.
 - [ ] Call `validate_tools(tools)` if tools are accepted
-      (duplicate-name check).
+      (duplicate names, and each tool's cache breakpoint `ttl`).
+- [ ] Call `validate_prompt_cache(config)` so a malformed
+      `prompt_cache` is rejected before sending. A wire with no
+      caching settings sends nothing for a well-formed one and never
+      rejects it.
 
 **Error mapping.**
 

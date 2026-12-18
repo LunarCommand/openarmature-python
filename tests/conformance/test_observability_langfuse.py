@@ -225,9 +225,6 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
         "is how unexercised harness code gets in, so it rides the retrieval fixture "
         "cluster that 150 / 151 also wait on"
     ),
-    ("162-langfuse-cache-usage-keys", "openai_long_ttl_request_not_split"): (
-        "the call sets prompt_cache and a cache_breakpoint marker; not implemented (0129)"
-    ),
 }
 
 
@@ -2409,6 +2406,7 @@ def _materialize_messages(raw: list[dict[str, Any]]) -> list[Any]:
     out: list[Any] = []
     for entry in raw:
         role = entry.get("role")
+        marker = entry.get("cache_breakpoint")
         content: Any
         if "content_repeat" in entry:
             repeat = cast("dict[str, Any]", entry["content_repeat"])
@@ -2416,14 +2414,18 @@ def _materialize_messages(raw: list[dict[str, Any]]) -> list[Any]:
         else:
             content = entry.get("content")
         if role == "system":
-            out.append(SystemMessage(content=cast("str", content)))
+            out.append(SystemMessage(content=cast("str", content), cache_breakpoint=marker))
         elif role == "user":
-            out.append(UserMessage(content=cast("str", content)))
+            out.append(UserMessage(content=cast("str", content), cache_breakpoint=marker))
         elif role == "assistant":
-            out.append(AssistantMessage(content=cast("str", content)))
+            out.append(AssistantMessage(content=cast("str", content), cache_breakpoint=marker))
         elif role == "tool":
             out.append(
-                ToolMessage(content=cast("str", content), tool_call_id=cast("str", entry["tool_call_id"]))
+                ToolMessage(
+                    content=cast("str", content),
+                    tool_call_id=cast("str", entry["tool_call_id"]),
+                    cache_breakpoint=marker,
+                )
             )
         else:
             raise AssertionError(f"unknown message role: {role!r}")

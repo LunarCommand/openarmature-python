@@ -51,6 +51,8 @@ from .errors import (
 from .messages import (
     AssistantContentBlock,
     AssistantMessage,
+    CacheBreakpoint,
+    CacheTtl,
     ContentBlock,
     ForceTool,
     ImageBlock,
@@ -72,12 +74,13 @@ from .provider import (
     Provider,
     strict_mode_supported,
     validate_message_list,
+    validate_prompt_cache,
     validate_response_schema,
     validate_tool_choice,
     validate_tools,
 )
 from .providers import AnthropicProvider, OpenAIProvider, classify_http_error, parse_retry_after
-from .response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage
+from .response import FinishReason, ParsedValue, PromptCache, Response, RuntimeConfig, Usage
 
 if TYPE_CHECKING:
     # Eager-importing LlmRetryConfig would pull its base class from
@@ -100,6 +103,8 @@ __all__ = [
     "TRANSIENT_CATEGORIES",
     "AssistantContentBlock",
     "AssistantMessage",
+    "CacheBreakpoint",
+    "CacheTtl",
     "ContentBlock",
     "FinishReason",
     "ForceTool",
@@ -112,6 +117,7 @@ __all__ = [
     "Message",
     "OpenAIProvider",
     "ParsedValue",
+    "PromptCache",
     "Provider",
     "ProviderAuthentication",
     "ProviderInvalidModel",
@@ -139,6 +145,7 @@ __all__ = [
     "serialize_messages",
     "strict_mode_supported",
     "validate_message_list",
+    "validate_prompt_cache",
     "validate_response_schema",
     "validate_tool_choice",
     "validate_tools",

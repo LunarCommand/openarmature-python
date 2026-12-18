@@ -1,0 +1,423 @@
+"""Prompt-cache request settings: the types, their validation before a call
+sends anything, and the OpenAI mapping cases the conformance fixtures leave
+out."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from pydantic import BaseModel, ValidationError
+
+from openarmature.graph.middleware import deterministic_backoff
+from openarmature.llm import (
+    AssistantMessage,
+    CacheBreakpoint,
+    ImageBlock,
+    ImageSourceURL,
+    LlmRetryConfig,
+    Message,
+    OpenAIProvider,
+    PromptCache,
+    ProviderInvalidRequest,
+    RuntimeConfig,
+    SystemMessage,
+    TextBlock,
+    Tool,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+    validate_message_list,
+    validate_prompt_cache,
+    validate_tools,
+)
+from openarmature.llm.providers.openai import _message_to_wire
+from openarmature.prompts import FilesystemPromptBackend, SamplingConfig
+from openarmature.prompts.hashing import compute_rendered_hash
+
+_IMAGE = ImageSourceURL(url="https://example.invalid/crater.png")
+_MALFORMED = CacheBreakpoint.model_validate({"ttl": "medium"})
+_CALL = ToolCall(id="call_1", name="lookup", arguments={"crater": "Tycho"})
+
+
+def _ok_body() -> dict[str, Any]:
+    return {
+        "id": "cc-1",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "m",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _capturing(bodies: list[dict[str, Any]], *, fail_first: bool = False) -> httpx.MockTransport:
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        if fail_first and len(bodies) == 1:
+            return httpx.Response(503, json={"error": {"message": "down"}})
+        return httpx.Response(200, json=_ok_body())
+
+    return httpx.MockTransport(handler)
+
+
+def _provider(transport: httpx.MockTransport, *, fallback: bool = False) -> OpenAIProvider:
+    return OpenAIProvider(
+        base_url="http://test",
+        model="m",
+        api_key="k",
+        transport=transport,
+        force_prompt_augmentation_fallback=fallback,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Serialization
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        SystemMessage(content="You study the Moon."),
+        UserMessage(content=[TextBlock(text="Which crater?"), ImageBlock(source=_IMAGE)]),
+        AssistantMessage(content="Tycho.", tool_calls=[_CALL]),
+        ToolMessage(content="85 km", tool_call_id="call_1"),
+        Tool(name="lookup", description="Look up a crater.", parameters={"type": "object"}),
+    ],
+    ids=["system", "user-blocks", "assistant", "tool-message", "tool"],
+)
+def test_an_unmarked_model_dumps_without_the_marker_key(model: BaseModel) -> None:
+    assert "cache_breakpoint" not in json.dumps(model.model_dump(mode="json"))
+
+
+def test_a_marked_model_dumps_its_markers() -> None:
+    msg = UserMessage(
+        content=[TextBlock(text="Which crater?", cache_breakpoint=CacheBreakpoint(ttl="long"))],
+        cache_breakpoint=CacheBreakpoint(),
+    )
+    assert msg.model_dump(mode="json") == {
+        "role": "user",
+        "content": [{"type": "text", "text": "Which crater?", "cache_breakpoint": {"ttl": "long"}}],
+        "cache_breakpoint": {"ttl": None},
+    }
+
+
+# The hash of messages that carry no marker is the hash of their dump without
+# the key, so adding the field changed no existing prompt's rendered_hash. A
+# serializer that kept `cache_breakpoint: null` fails this.
+def test_rendered_hash_of_unmarked_messages_is_unchanged_by_the_marker_field() -> None:
+    messages: list[Message] = [
+        SystemMessage(content="You study the Moon."),
+        UserMessage(content=[TextBlock(text="Which crater?")]),
+    ]
+    canonical = json.dumps(
+        [
+            {"content": "You study the Moon.", "role": "system"},
+            {"content": [{"text": "Which crater?", "type": "text"}], "role": "user"},
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    assert compute_rendered_hash(messages) == "sha256:" + hashlib.sha256(canonical.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Construction and validation
+# ---------------------------------------------------------------------------
+
+
+def test_a_malformed_value_is_held_until_the_call() -> None:
+    assert CacheBreakpoint.model_validate({"ttl": "medium"}).ttl == "medium"
+    held = PromptCache.model_validate({"automatic": "true", "ttl": "medium"})
+    assert (held.automatic, held.ttl) == ("true", "medium")
+    config = RuntimeConfig.model_validate({"prompt_cache": {"automatic": "true"}})
+    assert config.prompt_cache is not None and config.prompt_cache.automatic == "true"
+
+
+@pytest.mark.parametrize(
+    ("model", "raw"),
+    [
+        (CacheBreakpoint, {"ttl": "short", "scope": "global"}),
+        (PromptCache, {"retention": "24h"}),
+    ],
+    ids=["marker", "prompt-cache"],
+)
+def test_an_unknown_subkey_is_refused_at_construction(model: type[BaseModel], raw: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        model.model_validate(raw)
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {"ttl": "medium"},
+        {"ttl": "SHORT"},
+        # Unhashable values: a set lookup on these raises TypeError, not the
+        # request error, so they pin the non-string guard.
+        {"ttl": ["short"]},
+        {"ttl": {"class": "long"}},
+        {"automatic": "true"},
+        {"automatic": 1},
+        {"automatic": 0},
+    ],
+    ids=[
+        "ttl-medium",
+        "ttl-uppercase",
+        "ttl-list",
+        "ttl-dict",
+        "automatic-string",
+        "automatic-one",
+        "automatic-zero",
+    ],
+)
+def test_validate_prompt_cache_rejects_a_malformed_subfield(raw: dict[str, Any]) -> None:
+    with pytest.raises(ProviderInvalidRequest, match="prompt_cache"):
+        validate_prompt_cache(RuntimeConfig(prompt_cache=PromptCache.model_validate(raw)))
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        {},
+        {"automatic": None, "ttl": None},
+        {"ttl": "short"},
+        {"automatic": False, "ttl": "long"},
+        {"automatic": True},
+    ],
+    ids=["empty", "nulls", "short", "explicit-long", "automatic"],
+)
+def test_validate_prompt_cache_accepts_a_well_formed_value(raw: dict[str, Any]) -> None:
+    validate_prompt_cache(RuntimeConfig(prompt_cache=PromptCache.model_validate(raw)))
+
+
+def test_validate_prompt_cache_accepts_no_setting() -> None:
+    validate_prompt_cache(None)
+    validate_prompt_cache(RuntimeConfig())
+
+
+@pytest.mark.parametrize(
+    "messages",
+    [
+        [SystemMessage(content="s", cache_breakpoint=_MALFORMED), UserMessage(content="u")],
+        [UserMessage(content="u", cache_breakpoint=_MALFORMED)],
+        [UserMessage(content=[TextBlock(text="t", cache_breakpoint=_MALFORMED)])],
+        [UserMessage(content=[ImageBlock(source=_IMAGE, cache_breakpoint=_MALFORMED)])],
+        [
+            UserMessage(content="u"),
+            AssistantMessage(content=[TextBlock(text="a", cache_breakpoint=_MALFORMED)]),
+            UserMessage(content="v"),
+        ],
+        # A marker on a block the OpenAI mapping drops still makes the call
+        # malformed: validation reads every marker, not only the ones sent.
+        [
+            UserMessage(content="u"),
+            AssistantMessage(
+                content=[
+                    TextBlock(text="", signature="sig", cache_breakpoint=_MALFORMED),
+                    TextBlock(text="a"),
+                ]
+            ),
+            UserMessage(content="v"),
+        ],
+        [
+            UserMessage(content="u"),
+            AssistantMessage(content="", tool_calls=[_CALL]),
+            ToolMessage(content="85 km", tool_call_id="call_1", cache_breakpoint=_MALFORMED),
+        ],
+    ],
+    ids=[
+        "system",
+        "user",
+        "text-block",
+        "image-block",
+        "assistant-block",
+        "dropped-block",
+        "tool-message",
+    ],
+)
+def test_a_malformed_marker_is_rejected(messages: list[Message]) -> None:
+    with pytest.raises(ProviderInvalidRequest, match="cache_breakpoint"):
+        validate_message_list(messages)
+
+
+# Unhashable values: a set lookup on these raises TypeError, not the request
+# error, so they pin the non-string guard.
+@pytest.mark.parametrize("ttl", [["short"], {}], ids=["list", "dict"])
+def test_an_unhashable_marker_ttl_is_rejected(ttl: object) -> None:
+    marker = CacheBreakpoint.model_validate({"ttl": ttl})
+    with pytest.raises(ProviderInvalidRequest, match="cache_breakpoint"):
+        validate_message_list([UserMessage(content="u", cache_breakpoint=marker)])
+
+
+def test_a_malformed_tool_marker_is_rejected() -> None:
+    tool = Tool(name="lookup", description="d", parameters={"type": "object"}, cache_breakpoint=_MALFORMED)
+    with pytest.raises(ProviderInvalidRequest, match=r"tools\[0\]\.cache_breakpoint"):
+        validate_tools([tool])
+
+
+def test_a_null_marker_ttl_is_valid() -> None:
+    marker = CacheBreakpoint.model_validate({"ttl": None})
+    validate_message_list([UserMessage(content="u", cache_breakpoint=marker)])
+
+
+# ---------------------------------------------------------------------------
+# complete() and per-attempt overrides
+# ---------------------------------------------------------------------------
+
+
+async def test_a_malformed_override_is_rejected_before_any_request() -> None:
+    bodies: list[dict[str, Any]] = []
+    provider = _provider(_capturing(bodies))
+    override = RuntimeConfig(prompt_cache=PromptCache.model_validate({"ttl": "medium"}))
+    try:
+        with pytest.raises(ProviderInvalidRequest, match="prompt_cache.ttl"):
+            await provider.complete(
+                [UserMessage(content="Which crater?")],
+                retry=LlmRetryConfig(
+                    max_attempts=2, backoff=deterministic_backoff(0), per_attempt_override=[override]
+                ),
+            )
+    finally:
+        await provider.aclose()
+    assert bodies == []
+
+
+# Kills a merge that dumps the override: the dump leaves prompt_cache a plain dict
+# on the retry's config. The override replaces the base's record whole.
+async def test_an_override_prompt_cache_reaches_the_retry_request() -> None:
+    bodies: list[dict[str, Any]] = []
+    provider = _provider(_capturing(bodies, fail_first=True))
+    try:
+        await provider.complete(
+            [UserMessage(content="Which crater?")],
+            config=RuntimeConfig(prompt_cache=PromptCache(ttl="short")),
+            retry=LlmRetryConfig(
+                max_attempts=2,
+                backoff=deterministic_backoff(0),
+                per_attempt_override=[RuntimeConfig(prompt_cache=PromptCache(automatic=False))],
+            ),
+        )
+    finally:
+        await provider.aclose()
+    assert [body.get("prompt_cache_options") for body in bodies] == [{"ttl": "30m"}, {"mode": "explicit"}]
+
+
+# ---------------------------------------------------------------------------
+# OpenAI mapping cases the fixtures leave out
+# ---------------------------------------------------------------------------
+
+
+def test_a_marked_assistant_string_with_tool_calls_sends_one_part() -> None:
+    wire = _message_to_wire(
+        AssistantMessage(content="Checking.", tool_calls=[_CALL], cache_breakpoint=CacheBreakpoint()),
+        call_ttl="short",
+    )
+    assert wire["content"] == [
+        {"type": "text", "text": "Checking.", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}}
+    ]
+    assert [call["id"] for call in wire["tool_calls"]] == ["call_1"]
+
+
+def test_a_marked_tool_message_with_empty_content_keeps_the_string() -> None:
+    wire = _message_to_wire(
+        ToolMessage(content="", tool_call_id="call_1", cache_breakpoint=CacheBreakpoint())
+    )
+    assert wire == {"role": "tool", "content": "", "tool_call_id": "call_1"}
+
+
+# With no marked system message, the augmentation fallback extends the first
+# system message as before. A marker on another role does not move it.
+async def test_the_fallback_directive_without_a_marked_system_message_extends_it() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        body = _ok_body()
+        body["choices"][0]["message"]["content"] = '{"crater": "Tycho"}'
+        return httpx.Response(200, json=body)
+
+    provider = _provider(httpx.MockTransport(_answer), fallback=True)
+    schema = {"type": "object", "properties": {"crater": {"type": "string"}}, "required": ["crater"]}
+    try:
+        await provider.complete(
+            [
+                SystemMessage(content="You study the Moon."),
+                UserMessage(content="Name a crater.", cache_breakpoint=CacheBreakpoint()),
+            ],
+            response_schema=schema,
+        )
+    finally:
+        await provider.aclose()
+    messages = bodies[0]["messages"]
+    assert len(messages) == 2
+    assert messages[0]["content"].startswith("You study the Moon.\n\n")
+    assert "JSON Schema" in messages[0]["content"]
+
+
+# Fixture 118 marks one system message per case, so it cannot tell "after the
+# last marked" from "after the first marked". Two marked messages can.
+async def test_the_fallback_directive_follows_the_last_marked_system_message() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        body = _ok_body()
+        body["choices"][0]["message"]["content"] = '{"crater": "Tycho"}'
+        return httpx.Response(200, json=body)
+
+    provider = _provider(httpx.MockTransport(_answer), fallback=True)
+    schema = {"type": "object", "properties": {"crater": {"type": "string"}}, "required": ["crater"]}
+    try:
+        await provider.complete(
+            [
+                SystemMessage(content="You study the Moon.", cache_breakpoint=CacheBreakpoint()),
+                SystemMessage(content="Answer in one word.", cache_breakpoint=CacheBreakpoint()),
+                SystemMessage(content="Prefer near-side craters."),
+                UserMessage(content="Name a crater."),
+            ],
+            response_schema=schema,
+        )
+    finally:
+        await provider.aclose()
+    messages = bodies[0]["messages"]
+    assert [m["role"] for m in messages] == ["system", "system", "system", "system", "user"]
+    assert isinstance(messages[2]["content"], str) and "JSON Schema" in messages[2]["content"]
+    assert messages[1]["content"] == [
+        {"type": "text", "text": "Answer in one word.", "prompt_cache_breakpoint": {"mode": "explicit"}}
+    ]
+    assert messages[3] == {"role": "system", "content": "Prefer near-side craters."}
+
+
+# ---------------------------------------------------------------------------
+# SamplingConfig
+# ---------------------------------------------------------------------------
+
+
+def test_sampling_config_refuses_prompt_cache() -> None:
+    with pytest.raises(ValidationError, match="prompt_cache"):
+        SamplingConfig(prompt_cache=PromptCache(ttl="short"))
+    assert SamplingConfig(temperature=0.2).prompt_cache is None
+
+
+async def test_a_sidecar_prompt_cache_key_is_ignored_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "production").mkdir()
+    (tmp_path / "production" / "summarize.j2").write_text("S: {{ text }}", encoding="utf-8")
+    (tmp_path / "production" / "summarize.config.json").write_text(
+        '{"temperature": 0.0, "prompt_cache": {"ttl": "short"}}', encoding="utf-8"
+    )
+    backend = FilesystemPromptBackend(tmp_path, sampling_source="per-prompt-sidecar")
+    with caplog.at_level(logging.WARNING):
+        prompt = await backend.fetch("summarize", "production")
+    assert prompt.sampling is not None
+    assert prompt.sampling.temperature == 0.0
+    assert prompt.sampling.prompt_cache is None
+    assert any("prompt_cache" in r.getMessage() for r in caplog.records)

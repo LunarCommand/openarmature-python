@@ -26,12 +26,14 @@ single ``Message`` can't see the rest of the list, so the boundary
 check enforces:
 
 - The list is non-empty.
-- The first message MAY be ``system``; otherwise the list begins
-  with ``user``.
+- The list begins with ``system`` or ``user``, and every ``system``
+  message comes before any message of another role.
 - The last message before the call MUST be ``user`` or ``tool``.
 - Every ``tool`` message's ``tool_call_id`` matches the ``id`` of an
   earlier assistant ``ToolCall``.
 - No assistant message is empty: each has content or tool calls.
+- Every cache breakpoint's ``ttl`` is ``"short"``, ``"long"`` or
+  ``None``.
 
 Violations raise ``provider_invalid_request``.
 """
@@ -39,7 +41,7 @@ Violations raise ``provider_invalid_request``.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, get_args
 from urllib.parse import unquote
 
 import jsonschema
@@ -51,9 +53,13 @@ from pydantic import BaseModel
 from .errors import ProviderInvalidRequest
 from .messages import (
     AssistantMessage,
+    CacheBreakpoint,
+    CacheTtl,
     ForceTool,
+    ImageBlock,
     Message,
     SystemMessage,
+    TextBlock,
     Tool,
     ToolChoice,
     ToolMessage,
@@ -140,10 +146,8 @@ def validate_message_list(messages: Sequence[Message]) -> None:
             f"messages: first message MUST be system or user (got role={first.role!r})"
         )
 
-    # System messages are only permitted at the first position. Per
-    # spec §3, at most one system message and only at the start of the
-    # conversation. A system message in the middle of the list is a
-    # request error.
+    # llm-provider §5: any number of system messages may lead the list, and one
+    # after a message of any other role is a request error.
     #
     # Note: this function does NOT enforce strict role alternation
     # (e.g., user → assistant → user). Some servers (notably vLLM with
@@ -153,11 +157,16 @@ def validate_message_list(messages: Sequence[Message]) -> None:
     # error message preserved. Pre-rejecting at the client boundary
     # would over-restrict providers like OpenAI and Anthropic that
     # handle templating permissively.
+    past_system = False
     for idx, msg in enumerate(messages):
-        if idx > 0 and isinstance(msg, SystemMessage):
+        if not isinstance(msg, SystemMessage):
+            past_system = True
+        elif past_system:
             raise ProviderInvalidRequest(
-                f"messages: system message MUST be the first message in the list (found at index {idx})"
+                f"messages: a system message MUST come before every message of another role "
+                f"(found at index {idx})"
             )
+        _check_message_markers(msg, idx)
         # llm-provider §3: an empty assistant turn is invalid in a request,
         # including one copied from a Response that was cut short.
         if isinstance(msg, AssistantMessage) and not msg.content and not msg.tool_calls:
@@ -191,16 +200,68 @@ def validate_message_list(messages: Sequence[Message]) -> None:
 
 def validate_tools(tools: Sequence[Tool] | None) -> None:
     """Validate tool-list invariants. Tool names MUST be unique
-    within a single ``complete()`` call."""
+    within a single ``complete()`` call, and each tool's cache
+    breakpoint ``ttl`` is ``"short"``, ``"long"`` or ``None``."""
     if not tools:
         return
     seen: set[str] = set()
-    for t in tools:
+    for idx, t in enumerate(tools):
         if t.name in seen:
             raise ProviderInvalidRequest(
                 f"tools: duplicate tool name {t.name!r} (must be unique within a call)"
             )
         seen.add(t.name)
+        _check_marker(t.cache_breakpoint, f"tools[{idx}]")
+
+
+_CACHE_TTLS: frozenset[str] = frozenset(get_args(CacheTtl))
+
+
+# A held ttl can be any value, and a set lookup would raise TypeError on an
+# unhashable one, so a non-string is refused before the lookup.
+def _is_cache_ttl(value: object) -> bool:
+    return isinstance(value, str) and value in _CACHE_TTLS
+
+
+# llm-provider §3 *A malformed marker*: a ttl that is present and not null MUST be
+# one of the two classes. A null ttl, and a null marker, count as absent.
+def _check_marker(marker: CacheBreakpoint | None, where: str) -> None:
+    if marker is None or marker.ttl is None:
+        return
+    if not _is_cache_ttl(marker.ttl):
+        raise ProviderInvalidRequest(
+            f"{where}.cache_breakpoint: ttl MUST be 'short' or 'long' (got {marker.ttl!r})"
+        )
+
+
+def _check_message_markers(msg: Message, idx: int) -> None:
+    where = f"messages[{idx}]"
+    _check_marker(msg.cache_breakpoint, where)
+    if isinstance(msg.content, str):
+        return
+    for block_idx, block in enumerate(msg.content):
+        # Thinking and redacted-thinking blocks carry no marker.
+        if isinstance(block, TextBlock | ImageBlock):
+            _check_marker(block.cache_breakpoint, f"{where}.content[{block_idx}]")
+
+
+def validate_prompt_cache(config: RuntimeConfig | None) -> None:
+    """Validate a config's prompt-caching settings.
+
+    Raises :class:`ProviderInvalidRequest` when ``prompt_cache.automatic``
+    is set and not a bool, or ``prompt_cache.ttl`` is set and not
+    ``"short"`` or ``"long"``. ``None`` subfields are unset and pass.
+    """
+    # llm-provider §6 *Prompt caching*: a malformed subfield is rejected at
+    # pre-send validation with provider_invalid_request.
+    if config is None or config.prompt_cache is None:
+        return
+    automatic = config.prompt_cache.automatic
+    if automatic is not None and not isinstance(automatic, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise ProviderInvalidRequest(f"prompt_cache.automatic MUST be a bool (got {automatic!r})")
+    ttl = config.prompt_cache.ttl
+    if ttl is not None and not _is_cache_ttl(ttl):
+        raise ProviderInvalidRequest(f"prompt_cache.ttl MUST be 'short' or 'long' (got {ttl!r})")
 
 
 # The string literals allowed under the §5 `tool_choice` shape.

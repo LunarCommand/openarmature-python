@@ -175,6 +175,10 @@ _SCHEMA_DIRECTIVE_TEMPLATE = (
 )
 
 
+def _schema_directive(schema_dict: dict[str, Any]) -> str:
+    return _SCHEMA_DIRECTIVE_TEMPLATE.format(schema_json=json.dumps(schema_dict, sort_keys=True))
+
+
 # Construct a fresh message list with a schema directive added. The
 # directive is appended to the existing system message's content when
 # present, or prepended as a new system message otherwise. The caller's
@@ -189,7 +193,7 @@ def _augment_messages_with_schema_directive(
     messages: Sequence[Message],
     schema_dict: dict[str, Any],
 ) -> list[Message]:
-    directive = _SCHEMA_DIRECTIVE_TEMPLATE.format(schema_json=json.dumps(schema_dict, sort_keys=True))
+    directive = _schema_directive(schema_dict)
     out: list[Message] = list(messages)
     if out and isinstance(out[0], SystemMessage):
         existing = out[0]
@@ -244,6 +248,7 @@ __all__ = [
     "_canonicalize_dict_keys",
     "_normalize_response_schema",
     "_parse_and_validate",
+    "_schema_directive",
     "_schema_not_honored",
     "parse_retry_after",
 ]

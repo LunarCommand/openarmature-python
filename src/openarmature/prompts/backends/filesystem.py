@@ -283,8 +283,13 @@ def _sampling_from_dict(data: dict[str, Any]) -> SamplingConfig:
     # verbatim would turn one stray key in an operator-authored file into a
     # pydantic error escaping `fetch()`, which is not one of the two documented
     # error types and so bypasses the manager's multi-backend fallback.
+    #
+    # prompt_cache is a RuntimeConfig field SamplingConfig refuses
+    # (prompt-management §3), so a sidecar key of that name is unrecognized here.
     declared: dict[str, Any] = {
-        k: v for k, v in data.items() if k in SamplingConfig.model_fields and k != "extras"
+        k: v
+        for k, v in data.items()
+        if k in SamplingConfig.model_fields and k not in ("extras", "prompt_cache")
     }
     ignored = sorted(set(data) - set(declared) - {"extras", "token_budget"})
     if ignored:

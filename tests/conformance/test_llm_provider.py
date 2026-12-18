@@ -57,7 +57,13 @@ from .harness import (
 )
 from .harness.capabilities import assert_some_case_ran, capability_skip_reason, report_recognized_skip
 from .harness.mock_messages import FixtureSchemaInvalid
-from .harness.wire import Bindings, check_wire_includes_body, match_wire_includes
+from .harness.wire import (
+    Bindings,
+    check_wire_includes_body,
+    match_wire_includes,
+    parse_wire_path,
+    wire_element_at,
+)
 
 CONFORMANCE_DIR = (
     Path(__file__).resolve().parents[2] / "openarmature-spec" / "spec" / "llm-provider" / "conformance"
@@ -183,17 +189,13 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
     # ----- v0.19.0 spec-pin bump (v0.121.0 -> v0.122.0) -----------------
-    # Proposal 0129 (prompt caching). Each row drops in the PR that builds
-    # what its fixture checks.
-    "108-anthropic-prompt-cache-setting": "prompt caching not implemented (0129)",
-    "109-anthropic-cache-breakpoints": "prompt caching not implemented (0129)",
-    "110-anthropic-cache-breakpoint-limit": "prompt caching not implemented (0129)",
-    "112-openai-prompt-cache-options": "prompt caching not implemented (0129)",
-    "113-openai-cache-breakpoints": "prompt caching not implemented (0129)",
+    # Proposal 0129 (prompt caching) on the Anthropic mapping. Each row drops in
+    # the PR that builds what its fixture checks.
+    "108-anthropic-prompt-cache-setting": "Anthropic prompt caching not implemented (0129)",
+    "109-anthropic-cache-breakpoints": "Anthropic prompt caching not implemented (0129)",
+    "110-anthropic-cache-breakpoint-limit": "Anthropic prompt caching not implemented (0129)",
     "115-gemini-prompt-cache-sends-nothing": "Gemini provider not implemented (0038 not-yet)",
-    "116-anthropic-managed-cache-control": "prompt caching not implemented (0129)",
-    "117-openai-managed-prompt-cache-options": "prompt caching not implemented (0129)",
-    "118-openai-augmentation-marked-system": "prompt caching not implemented (0129)",
+    "116-anthropic-managed-cache-control": "Anthropic prompt caching not implemented (0129)",
 }
 
 # Per-case deferrals within an otherwise-activated fixture, keyed by
@@ -225,16 +227,12 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
     ("083-openai-refusal-finish-reason", "streamed_null_refusal_leaves_content_and_stop"): (
         "streamed refusal; streaming not implemented (0062)"
     ),
-    # Proposal 0129's cache usage: the streamed merge needs streaming, and the
-    # first 114 case's call sets prompt_cache and a cache_breakpoint marker.
+    # Proposal 0129's cache usage: the streamed merge needs streaming.
     ("111-anthropic-cache-usage", "streamed_usage_from_message_start"): (
         "streamed call; streaming not implemented (0062)"
     ),
     ("111-anthropic-cache-usage", "streamed_null_delta_counters_replace_nothing"): (
         "streamed call; streaming not implemented (0062)"
-    ),
-    ("114-openai-cache-write-usage", "cache_read_and_write_reported"): (
-        "prompt_cache and cache_breakpoint not implemented (0129)"
     ),
 }
 
@@ -397,14 +395,17 @@ def _build_provider(
 
 def _build_message(raw: Mapping[str, Any]) -> Message:
     role = raw["role"]
+    # llm-provider §3: any role may carry a cache_breakpoint marker. A block's
+    # own marker rides in the block mapping that Pydantic parses.
+    marker = raw.get("cache_breakpoint")
     if role == "system":
-        return SystemMessage(content=cast("str", raw["content"]))
+        return SystemMessage(content=cast("str", raw["content"]), cache_breakpoint=marker)
     if role == "user":
         # Per spec §3, user content is str OR a list of content blocks.
         # Pydantic's discriminated union on the block ``type`` field
         # parses each dict in the list to the right TextBlock /
         # ImageBlock variant automatically.
-        return UserMessage(content=raw["content"])
+        return UserMessage(content=raw["content"], cache_breakpoint=marker)
     if role == "assistant":
         tool_calls_raw = raw.get("tool_calls")
         tool_calls: list[ToolCall] | None = None
@@ -419,11 +420,14 @@ def _build_message(raw: Mapping[str, Any]) -> Message:
             ]
         # A string, or a list of text / thinking / redacted-thinking blocks
         # that Pydantic parses on the block ``type``.
-        return AssistantMessage(content=raw.get("content") or "", tool_calls=tool_calls)
+        return AssistantMessage(
+            content=raw.get("content") or "", tool_calls=tool_calls, cache_breakpoint=marker
+        )
     if role == "tool":
         return ToolMessage(
             content=cast("str", raw["content"]),
             tool_call_id=cast("str", raw["tool_call_id"]),
+            cache_breakpoint=marker,
         )
     raise AssertionError(f"unknown message role in fixture: {role!r}")
 
@@ -436,6 +440,7 @@ def _build_tools(raw_list: list[Mapping[str, Any]] | None) -> list[Tool] | None:
             name=cast("str", t["name"]),
             description=cast("str", t["description"]),
             parameters=cast("dict[str, Any]", t["parameters"]),
+            cache_breakpoint=t.get("cache_breakpoint"),
         )
         for t in raw_list
     ]
@@ -514,14 +519,19 @@ def _assert_wire_expectations(
     # one request was sent; the list form names every request, in order.
     exact = call_spec.get("expected_wire_request")
     includes = cast("Mapping[str, Any] | None", call_spec.get("expected_wire_request_includes"))
+    at = cast("Mapping[str, Any] | None", call_spec.get("expected_wire_request_at"))
     absent = cast("list[str] | None", call_spec.get("expected_wire_request_absent_keys"))
     count = call_spec.get("expected_wire_request_count")
     if exact is not None and includes is not None:
         raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_includes at one position")
+    # §5.16: the exact body already fixes every element.
+    if exact is not None and at is not None:
+        raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_at at one position")
+    at_paths = {key: parse_wire_path(key) for key in at} if at is not None else {}
     bodies = [request_body(r) for r in captured[wire_count_before:] if r.url.path == path]
     if count is not None:
         implied = None
-        if includes is not None:
+        if includes is not None or at is not None:
             implied = 1
         elif exact is not None:
             implied = len(cast("list[Any]", exact)) if isinstance(exact, list) else 1
@@ -544,6 +554,12 @@ def _assert_wire_expectations(
             f"expected_wire_request_includes asserts one request; the call sent {len(bodies)}"
         )
         match_wire_includes(bodies[0], includes, bindings=bindings)
+    if at is not None:
+        assert len(bodies) == 1, f"expected_wire_request_at asserts one request; the call sent {len(bodies)}"
+        for key, want in at.items():
+            found, element = wire_element_at(bodies[0], at_paths[key])
+            assert found, f"expected_wire_request_at: the request has nothing at {key}"
+            match_wire_body(element, want, path=key, bindings=bindings)
     if absent is not None:
         for idx, body in enumerate(bodies):
             present = [key for key in absent if key in body]
@@ -799,6 +815,7 @@ _CASE_LEVEL_CALL_KEYS = (
     "expected",
     "expected_wire_request",
     "expected_wire_request_includes",
+    "expected_wire_request_at",
     "expected_wire_request_absent_keys",
     "expected_wire_request_count",
     "response_schema",

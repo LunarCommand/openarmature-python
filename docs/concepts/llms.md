@@ -429,8 +429,11 @@ provider = OpenAIProvider(
 ```
 
 In fallback mode the provider adds a system directive containing the
-serialized schema: appended to a leading system message, or as a new
-first message when there is none. It also omits `response_format` from
+serialized schema: appended to the first system message, or as a new
+first message when there is none. When a system message carries a cache
+breakpoint, the directive goes in a system message of its own, directly
+after the last marked one, so the prefix you marked is the one cached
+(see [Prompt caching](#prompt-caching)). It also omits `response_format` from
 the wire and parses-and-validates the response post-receive. The
 behavioral contract is identical: `Response.parsed` populates the same
 way; failures raise `StructuredOutputInvalid` the same way. The
@@ -833,6 +836,116 @@ non-additive field **rejects** a conflicting value with
 managed one is a harmless no-op). Reach for a differently-configured
 provider instance rather than trying to override a managed field through
 extras. Every other extras key still rides through untouched.
+
+## Prompt caching
+
+A provider can cache the start of a prompt and bill a repeated prefix at
+a lower rate. Two settings control this. Both change what a call costs,
+never what the model answers.
+
+`RuntimeConfig.prompt_cache` sets caching for the whole call:
+
+```python
+from openarmature.llm import PromptCache, RuntimeConfig
+
+config = RuntimeConfig(prompt_cache=PromptCache(automatic=False, ttl="long"))
+```
+
+- `automatic=True` turns on the provider's automatic caching, which
+  places one breakpoint at the end of the cacheable prompt and moves it
+  forward as the conversation grows. `automatic=False` turns it off, so
+  only the breakpoints you mark are cached.
+- `ttl` is how long the cache entries the call writes live, `"short"`
+  or `"long"`. Each provider maps the two classes to its own lifetimes.
+
+A field left `None` keeps the provider's default.
+
+`cache_breakpoint` marks where a cached prefix ends: everything in the
+request up to and including the marked element. A message of any role,
+a `TextBlock`, an `ImageBlock` and a `Tool` each take one:
+
+```python
+from openarmature.llm import CacheBreakpoint, SystemMessage, TextBlock, UserMessage
+
+messages = [
+    SystemMessage(content=MISSION_HANDBOOK, cache_breakpoint=CacheBreakpoint(ttl="long")),
+    UserMessage(
+        content=[
+            TextBlock(text=APOLLO_17_EVA_LOG, cache_breakpoint=CacheBreakpoint()),
+            TextBlock(text="How long was the third moonwalk?"),
+        ]
+    ),
+]
+```
+
+A marker with no `ttl` of its own takes the call's `prompt_cache.ttl`,
+and with neither, the provider's default. Markers that land on the same
+place, as when a marked message's last block is marked too, make one
+breakpoint with the longer lifetime.
+
+A provider that cannot honor a setting sends nothing for it rather than
+failing the call. A malformed value, a `ttl` other than `"short"` or
+`"long"` or an `automatic` that is not a bool, is kept when you build
+the config or the message, and `complete()` rejects it with
+`ProviderInvalidRequest` before sending anything. A per-attempt override
+in `LlmRetryConfig` is checked the same way.
+
+What the cache did comes back on `response.usage`: `cached_tokens`
+counts input read from the cache, `cache_creation_tokens` input written
+to it, and `cache_creation_long_ttl_tokens` the part of those writes
+made with the long lifetime. `prompt_tokens` includes all of them.
+
+### On `OpenAIProvider`
+
+| Setting | Sent as |
+|---|---|
+| `automatic=False` | `prompt_cache_options.mode: "explicit"` |
+| `automatic=True` | nothing, since OpenAI caches automatically by default |
+| `ttl="short"` | `prompt_cache_options.ttl: "30m"` |
+| `ttl="long"` | nothing on the request, `"12h"` on each breakpoint without its own `ttl` |
+| a marker | `prompt_cache_breakpoint: {"mode": "explicit", "ttl": ...}` on a content part, with `"30m"` or `"12h"`, or no `ttl` when neither the marker nor the call sets one |
+
+Breakpoints go on content parts, which leads to a few rules:
+
+- A marked message whose content is a string goes out as a one-part
+  array carrying the breakpoint. An unmarked message keeps the string.
+- A message's marker goes on its last content part, after thinking
+  blocks and empty signed text blocks are dropped.
+- An assistant message that a breakpoint lands on sends one text part
+  per text block instead of one joined string, so a marker on an early
+  block stays on that block.
+- A marker with nowhere to go sends nothing: a marker on a `Tool`, on a
+  dropped block, or on an assistant message with only tool calls.
+
+Every breakpoint is sent. OpenAI writes at most four per request and
+keeps the latest ones; the provider does not reject a request that
+carries more.
+
+OpenAI documents these fields for `gpt-5.6` and later. The provider
+sends what you ask for whatever model it is bound to. Models before
+`gpt-5.6` reject both fields with a 400, which surfaces as
+`ProviderInvalidRequest`, and another OpenAI-compatible server may too.
+Of the `prompt_cache` settings, only `automatic=True` and `ttl="long"`
+send nothing on the request, so only they are safe in a config shared
+with such a server. A marker's breakpoint is always sent, so a marked
+call fails there.
+
+OpenAI's Chat Completions endpoint also rejects a `ttl` on a breakpoint
+as an unknown parameter. A breakpoint carries one whenever its marker or
+the call has a lifetime class, so on OpenAI, mark with
+`CacheBreakpoint()` and leave `prompt_cache.ttl` unset. The lifetime of
+the entries a call writes can still be set to 30 minutes with
+`ttl="short"` when no message or block is marked.
+
+`prompt_cache_options` is managed while the provider produces it (see
+[Provider-specific extras](#provider-specific-extras)): an extras value
+equal to it is a no-op, and a different one is rejected. While the call
+produces none, an extras `prompt_cache_options` is sent as written.
+`prompt_cache_key` is never managed and rides in `extras` untouched.
+
+### On `AnthropicProvider`
+
+`AnthropicProvider` accepts both settings and does not send them yet.
 
 ## Errors at the LLM boundary
 

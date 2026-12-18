@@ -34,9 +34,47 @@ from pydantic import (
     ConfigDict,
     Field,
     SerializerFunctionWrapHandler,
+    SkipValidation,
     model_serializer,
     model_validator,
 )
+
+# The two portable prompt-cache lifetime classes (llm-provider §6 *Prompt
+# caching*). Each provider mapping sends its own vendor value for a class.
+CacheTtl = Literal["short", "long"]
+
+
+# llm-provider §3 *A malformed marker*: a ttl outside the two classes is rejected
+# at pre-send validation, not at construction, so the field holds what the caller
+# wrote and validate_message_list / validate_tools check it.
+class CacheBreakpoint(BaseModel):
+    """Marks the end of a prompt prefix the provider should cache.
+
+    The prefix is everything in the request up to and including the marked
+    message, content block or tool. ``CacheBreakpoint()`` marks it with the
+    call's lifetime class.
+
+    Attributes:
+        ttl: This breakpoint's lifetime class, ``"short"`` or ``"long"``. When
+            ``None``, the call's ``RuntimeConfig.prompt_cache.ttl`` applies,
+            and when that is unset too, the provider's default. ``complete()``
+            rejects any other value with ``ProviderInvalidRequest`` before
+            sending.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ttl: SkipValidation[CacheTtl | None] = None
+
+
+# A dump leaves out each named field whose value is None, so a model that never
+# sets it serializes as it did before the field existed: rendered_hash and
+# checkpointed state stay the same for it.
+def _without_unset(data: dict[str, Any], model: BaseModel, *names: str) -> dict[str, Any]:
+    for name in names:
+        if getattr(model, name) is None:
+            data.pop(name, None)
+    return data
 
 
 class ToolCall(BaseModel):
@@ -67,6 +105,9 @@ class Tool(BaseModel):
     types" intent surfaces directly; implementations may offer
     ergonomic constructors that compile from native types (Pydantic
     ``model_json_schema()``) but the surface is JSON Schema.
+
+    ``cache_breakpoint`` marks the end of a prompt prefix that ends with this
+    tool's definition. A provider with no wire form for it sends nothing.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -74,6 +115,11 @@ class Tool(BaseModel):
     name: str
     description: str
     parameters: dict[str, Any]
+    cache_breakpoint: CacheBreakpoint | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_marker(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return _without_unset(handler(self), self, "cache_breakpoint")
 
 
 # Spec: realizes llm-provider §5 `tool_choice` discriminated-union
@@ -127,13 +173,20 @@ class _MessageBase(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    # Each subclass declares cache_breakpoint last, after its role fields.
+    @model_serializer(mode="wrap")
+    def _omit_unset_marker(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return _without_unset(handler(self), self, "cache_breakpoint")
+
 
 class SystemMessage(_MessageBase):
     """System messages have non-empty ``content``; no tool_calls; no
-    tool_call_id."""
+    tool_call_id. ``cache_breakpoint`` marks the end of a prompt prefix
+    the provider should cache."""
 
     role: Literal["system"] = "system"
     content: str
+    cache_breakpoint: CacheBreakpoint | None = None
 
     @model_validator(mode="after")
     def _check_content(self) -> SystemMessage:
@@ -155,6 +208,8 @@ class TextBlock(BaseModel):
         signature: The provider's opaque reasoning-continuity token on a
             text block it returned, or ``None``. Send it back unchanged to
             the same provider; never construct or change it.
+        cache_breakpoint: Marks the end of a prompt prefix, ending with this
+            block, that the provider should cache. ``None`` for no marker.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -162,6 +217,7 @@ class TextBlock(BaseModel):
     type: Literal["text"] = "text"
     text: str
     signature: str | None = None
+    cache_breakpoint: CacheBreakpoint | None = None
 
     # llm-provider §3.1.1: empty text is valid only on a signed block. An
     # empty-string signature does not count as one.
@@ -173,14 +229,9 @@ class TextBlock(BaseModel):
             )
         return self
 
-    # An unsigned block dumps without the key, so rendered_hash and
-    # checkpointed state for unsigned blocks don't depend on the field.
     @model_serializer(mode="wrap")
-    def _omit_unset_signature(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        data: dict[str, Any] = handler(self)
-        if self.signature is None:
-            data.pop("signature", None)
-        return data
+    def _omit_unset_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return _without_unset(handler(self), self, "signature", "cache_breakpoint")
 
 
 class ImageSourceURL(BaseModel):
@@ -250,6 +301,8 @@ class ImageBlock(BaseModel):
         detail: Image-processing fidelity hint. One of ``"auto"``,
             ``"low"``, ``"high"``. ``None`` (the default) omits the
             field from the wire.
+        cache_breakpoint: Marks the end of a prompt prefix, ending with this
+            block, that the provider should cache. ``None`` for no marker.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -261,12 +314,17 @@ class ImageBlock(BaseModel):
     # media_type MAY be consumed as a hint.
     media_type: str | None = None
     detail: Literal["auto", "low", "high"] | None = None
+    cache_breakpoint: CacheBreakpoint | None = None
 
     @model_validator(mode="after")
     def _check_media_type_for_inline(self) -> ImageBlock:
         if isinstance(self.source, ImageSourceInline) and self.media_type is None:
             raise ValueError("image block: media_type is required when source is inline")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_marker(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return _without_unset(handler(self), self, "cache_breakpoint")
 
 
 # Discriminated union over the two content-block shapes. The
@@ -344,10 +402,12 @@ AssistantContentBlock = Annotated[
 class UserMessage(_MessageBase):
     """User messages carry content as either a non-empty text string
     or a non-empty ordered sequence of content blocks (text and/or
-    image). No tool_calls; no tool_call_id."""
+    image). No tool_calls; no tool_call_id. ``cache_breakpoint`` marks
+    the end of a prompt prefix the provider should cache."""
 
     role: Literal["user"] = "user"
     content: str | list[ContentBlock]
+    cache_breakpoint: CacheBreakpoint | None = None
 
     @model_validator(mode="after")
     def _check_content(self) -> UserMessage:
@@ -373,6 +433,9 @@ class AssistantMessage(_MessageBase):
 
     A response carries a block list only from a provider that surfaces
     reasoning content.
+
+    ``cache_breakpoint`` marks the end of a prompt prefix the provider
+    should cache. A response never sets it.
     """
 
     # llm-provider §3: the empty-content rule is checked at the complete()
@@ -381,6 +444,7 @@ class AssistantMessage(_MessageBase):
     role: Literal["assistant"] = "assistant"
     content: str | list[AssistantContentBlock] = ""
     tool_calls: list[ToolCall] | None = None
+    cache_breakpoint: CacheBreakpoint | None = None
 
 
 # The text of an assistant message's content: a string as it is, a block list
@@ -396,11 +460,14 @@ class ToolMessage(_MessageBase):
     ``tool_call_id`` is required and must match the ``id`` of an
     earlier assistant ``ToolCall`` in the same message list. The
     list-level matching is checked at the ``complete()`` boundary by
-    :func:`provider.validate_message_list`, not at construction."""
+    :func:`provider.validate_message_list`, not at construction.
+    ``cache_breakpoint`` marks the end of a prompt prefix the provider
+    should cache."""
 
     role: Literal["tool"] = "tool"
     content: str
     tool_call_id: str
+    cache_breakpoint: CacheBreakpoint | None = None
 
 
 # Discriminated union over the four role-typed shapes. Pydantic uses
@@ -416,6 +483,8 @@ __all__ = [
     "_assistant_text",
     "AssistantContentBlock",
     "AssistantMessage",
+    "CacheBreakpoint",
+    "CacheTtl",
     "ContentBlock",
     "ForceTool",
     "ImageBlock",

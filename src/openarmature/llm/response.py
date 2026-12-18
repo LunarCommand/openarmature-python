@@ -13,18 +13,18 @@ returned; including fields the abstraction doesn't normalize
 (logprobs, content-filter detail, vendor-specific extensions) so
 users who need them can reach through the abstraction directly.
 
-``RuntimeConfig`` is the optional per-call sampling-parameter record.
-Implementations MAY accept additional provider-specific fields; the
-seven declared here are the mandated minimum.
+``RuntimeConfig`` is the optional per-call record of sampling parameters
+and prompt-caching settings. Provider-specific fields go in its ``extras``
+container.
 """
 
 from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SkipValidation, model_validator
 
-from .messages import AssistantMessage
+from .messages import AssistantMessage, CacheTtl
 
 # ``parsed`` may carry either a raw dict (when the caller passed a
 # JSON-Schema dict as response_schema) or a Pydantic model instance
@@ -160,12 +160,42 @@ def empty_content_problem(message: AssistantMessage, finish_reason: str) -> str 
     )
 
 
-# Spec §6 declared-field surface: seven optional fields. Undeclared fields go in
+# llm-provider §6 *Prompt caching*: a malformed subfield is rejected at pre-send
+# validation, not at construction, so the subfields hold what the caller wrote
+# and validate_prompt_cache checks them. A None subfield is unset (null-skip).
+class PromptCache(BaseModel):
+    """Prompt-caching settings for a call. A cost setting: it changes what
+    the call costs, never what the model answers.
+
+    A provider that cannot honor a setting sends nothing for it rather than
+    rejecting the call.
+
+    Attributes:
+        automatic: ``True`` turns on the provider's automatic caching, which
+            places one breakpoint at the end of the cacheable prompt and moves
+            it forward as a conversation grows. ``False`` turns it off.
+            ``None`` leaves the provider's default.
+        ttl: The lifetime class of the cache entries the call writes,
+            ``"short"`` or ``"long"``, and of each ``CacheBreakpoint`` with no
+            ``ttl`` of its own. ``None`` leaves the provider's default.
+
+    ``complete()`` rejects an ``automatic`` that is not a bool, or a ``ttl``
+    that is not ``"short"`` or ``"long"``, with ``ProviderInvalidRequest``
+    before sending.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    automatic: SkipValidation[bool | None] = None
+    ttl: SkipValidation[CacheTtl | None] = None
+
+
+# Spec §6 declared-field surface: eight optional fields. Undeclared fields go in
 # the `extras` container and are forwarded to the wire body untouched; declared
 # fields with value ``None`` are omitted (null-skip). Both rules are enforced by
 # the §8 wire-format mapping, not by RuntimeConfig itself.
 class RuntimeConfig(BaseModel):
-    """Per-call sampling parameters and budget hints."""
+    """Per-call sampling parameters, budget hints and prompt-caching settings."""
 
     # §6 (0122): undeclared fields live in a container that is separately
     # addressable from the declared ones, so a caller can set a declared field
@@ -195,6 +225,9 @@ class RuntimeConfig(BaseModel):
     # key ``stop`` on emission. OpenAI is the outlier on the shorter
     # name; the declared layer matches the cross-vendor norm.
     stop_sequences: list[str] | None = None
+    # Proposal 0129. Not a sampling field: prompt-management §3 leaves it off
+    # SamplingConfig.
+    prompt_cache: PromptCache | None = None
 
     # Pure Python ergonomic, not a spec contract. The wire-layer null-skip rule
     # already drops ``None``-valued declared fields, so this exists solely to let
@@ -214,6 +247,7 @@ class RuntimeConfig(BaseModel):
 __all__ = [
     "FinishReason",
     "ParsedValue",
+    "PromptCache",
     "Response",
     "RuntimeConfig",
     "Usage",
