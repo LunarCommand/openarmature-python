@@ -168,7 +168,10 @@ class PromptCache(BaseModel):
     the call costs, never what the model answers.
 
     A provider that cannot honor a setting sends nothing for it rather than
-    rejecting the call.
+    rejecting the call. A call can still be rejected for asking for more
+    breakpoints than the provider accepts, as ``AnthropicProvider`` does
+    above four, or for an ``extras`` value that conflicts with a field these
+    settings produce.
 
     Attributes:
         automatic: ``True`` turns on the provider's automatic caching, which

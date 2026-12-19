@@ -144,7 +144,8 @@ The same `extras` route works for any other Messages API parameter
 without a `RuntimeConfig` field, such as `top_k` or `metadata`. The
 keys the provider builds itself are reserved: `model`, `messages`,
 `system`, `tools`, `tool_choice` and `stream`, plus `temperature`,
-`top_p` and `max_tokens` when `RuntimeConfig` sets them. An `extras`
+`top_p` and `max_tokens` when `RuntimeConfig` sets them, and
+`cache_control` when `prompt_cache.automatic` is `True`. An `extras`
 value for a reserved key raises `ProviderInvalidRequest`, unless it
 matches what the provider sends, in which case it is ignored. A
 `stop_sequences` extra is merged with `RuntimeConfig.stop_sequences`.
@@ -272,7 +273,9 @@ handbook = SystemMessage(
 ```
 
 A request holds at most four breakpoints, automatic caching included, and
-`complete()` rejects a call that would send more. See
+`complete()` rejects a call that would send more. It counts your markers
+and `prompt_cache.automatic`, not a `cache_control` set through
+`extras`. See
 [Prompt caching](../concepts/llms.md#on-anthropicprovider) for what each
 setting sends and Anthropic's rules for mixing lifetimes.
 

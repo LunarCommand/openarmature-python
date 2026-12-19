@@ -885,11 +885,18 @@ place, as when a marked message's last block is marked too, make one
 breakpoint with the longer lifetime.
 
 A provider that cannot honor a setting sends nothing for it rather than
-failing the call. A malformed value, a `ttl` other than `"short"` or
+failing the call. Two things can still get a call rejected before it is
+sent: more breakpoints than the provider accepts, which
+[`AnthropicProvider`](#on-anthropicprovider) checks, and an extras value
+that conflicts with a field a setting produces.
+
+A malformed value, a `ttl` other than `"short"` or
 `"long"` or an `automatic` that is not a bool, is kept when you build
 the config or the message, and `complete()` rejects it with
 `ProviderInvalidRequest` before sending anything. A per-attempt override
-in `LlmRetryConfig` is checked the same way.
+in `LlmRetryConfig` is checked the same way. An override's
+`prompt_cache` replaces the base config's whole record, so repeat the
+`ttl` in it when the retry should keep one.
 
 What the cache did comes back on `response.usage`: `cached_tokens`
 counts input read from the cache, `cache_creation_tokens` input written
