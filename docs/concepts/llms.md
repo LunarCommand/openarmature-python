@@ -444,7 +444,8 @@ inspect which path is active.
 constructor argument: `"native"` (the default) sends the schema as
 `output_config.format`, `"tool_coercion"` forces a synthetic tool whose
 input schema is the response schema, for older models, and
-`"prompt_augmentation"` works as above. See
+`"prompt_augmentation"` works as above, except that beside a marked
+system message the directive goes after all of your system messages. See
 [Anthropic](../model-providers/anthropic.md#structured-output).
 
 Each call also reports the path its request took, as
@@ -945,7 +946,58 @@ produces none, an extras `prompt_cache_options` is sent as written.
 
 ### On `AnthropicProvider`
 
-`AnthropicProvider` accepts both settings and does not send them yet.
+| Setting | Sent as |
+|---|---|
+| `automatic=True` | `cache_control: {"type": "ephemeral", "ttl": ...}` at the top level of the request |
+| `automatic=False` | nothing, since Anthropic caches only when asked |
+| `ttl="short"` | `"5m"`, on the automatic `cache_control` and on each breakpoint without its own `ttl` |
+| `ttl="long"` | `"1h"`, in the same places |
+| a marker | `cache_control: {"type": "ephemeral", "ttl": ...}` on the element it marks |
+
+When neither the marker nor the call sets a lifetime, `cache_control`
+carries no `ttl`, and Anthropic keeps the entry for five minutes.
+
+Where a marker goes depends on what it marks:
+
+- A `Tool`, a `TextBlock` or an `ImageBlock` carries it on its own
+  entry, and a tool message on its `tool_result` block.
+- A user or assistant message carries it on its last block, skipping
+  thinking blocks, which cannot carry one. Tool calls come after the
+  text, so a marked assistant message with tool calls carries it on the
+  last `tool_use` block.
+- A marked message whose content is a string goes out as one text block.
+  An unmarked message keeps the string.
+- When any system message is marked, `system` goes out as one text block
+  per system message instead of one joined string, so each breakpoint
+  stays at the end of the message you marked.
+- A marker with nowhere to go sends nothing: a marker on a dropped empty
+  signed text block, or on an assistant message that holds only thinking
+  blocks.
+
+Anthropic accepts at most four breakpoints per request, and automatic
+caching takes one of them. A call that would send more raises
+`ProviderInvalidRequest` before sending. Markers that land on the same
+block count once, and one that sends nothing does not count. The check
+runs on each attempt, so a per-attempt override that turns `automatic`
+on can be what takes a retry over the limit.
+
+Anthropic has two more rules, which it checks itself. Breaking either
+one comes back as a 400, raised as `ProviderInvalidRequest`:
+
+- A `"long"` breakpoint must come before every shorter one, in the order
+  tools, system messages, then the rest. A breakpoint with no lifetime
+  counts as five minutes here.
+- With `automatic=True`, a marker on the last block must have the same
+  lifetime as the automatic one.
+
+A prefix shorter than the model's minimum is not cached and raises no
+error; `cache_creation_tokens` comes back `0`.
+
+The top-level `cache_control` is managed while `automatic` is `True`
+(see [Provider-specific extras](#provider-specific-extras)): an extras
+value equal to it is a no-op, and a different one is rejected. On any
+other call an extras `cache_control` is sent as written, and it does not
+count toward the four-breakpoint check.
 
 ## Errors at the LLM boundary
 

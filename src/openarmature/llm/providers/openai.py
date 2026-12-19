@@ -107,6 +107,7 @@ from ..response import (
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import (
     _augment_messages_with_schema_directive,
+    _breakpoint_class,
     _canonicalize_dict_keys,
     _parse_and_validate,
     _schema_directive,
@@ -875,9 +876,6 @@ def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[
 # on a breakpoint. The request-level ttl accepts only "30m" (§8.1.1).
 _BREAKPOINT_TTL: dict[str, str] = {"short": "30m", "long": "12h"}
 
-# §3 *Markers on one element*: long beats short, and either beats no class.
-_CLASS_RANK: dict[CacheTtl | None, int] = {None: 0, "short": 1, "long": 2}
-
 
 # §8.1.1 *Prompt caching*: automatic: true and ttl: "long" produce no key, and the
 # mapping sends prompt_cache_options only when some subfield produces one.
@@ -890,12 +888,9 @@ def _prompt_cache_options(prompt_cache: PromptCache) -> dict[str, str]:
     return options
 
 
-# §3 *Markers on one element*: the markers landing on one part make one
-# breakpoint, carrying the longest class among them. A marker's class is its own
-# ttl, else the call's; with no class at all the breakpoint carries no ttl.
+# §8.1.1 *Cache breakpoints*: a breakpoint with no lifetime class carries no ttl.
 def _breakpoint(markers: Sequence[CacheBreakpoint], call_ttl: CacheTtl | None) -> dict[str, str]:
-    classes: list[CacheTtl | None] = [m.ttl if m.ttl is not None else call_ttl for m in markers]
-    lifetime = max(classes, key=_CLASS_RANK.__getitem__)
+    lifetime = _breakpoint_class(markers, call_ttl)
     breakpoint: dict[str, str] = {"mode": "explicit"}
     if lifetime is not None:
         breakpoint["ttl"] = _BREAKPOINT_TTL[lifetime]

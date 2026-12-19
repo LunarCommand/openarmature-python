@@ -1,6 +1,6 @@
 """Prompt-cache request settings: the types, their validation before a call
-sends anything, and the OpenAI mapping cases the conformance fixtures leave
-out."""
+sends anything, and the OpenAI and Anthropic mapping cases the conformance
+fixtures leave out."""
 
 from __future__ import annotations
 
@@ -12,10 +12,11 @@ from typing import Any
 
 import httpx
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, SecretStr, ValidationError
 
 from openarmature.graph.middleware import deterministic_backoff
 from openarmature.llm import (
+    AnthropicProvider,
     AssistantMessage,
     CacheBreakpoint,
     ImageBlock,
@@ -393,6 +394,160 @@ async def test_the_fallback_directive_follows_the_last_marked_system_message() -
         {"type": "text", "text": "Answer in one word.", "prompt_cache_breakpoint": {"mode": "explicit"}}
     ]
     assert messages[3] == {"role": "system", "content": "Prefer near-side craters."}
+
+
+# ---------------------------------------------------------------------------
+# Anthropic mapping cases the fixtures leave out
+# ---------------------------------------------------------------------------
+
+_CRATER_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {"crater": {"type": "string"}},
+    "required": ["crater"],
+}
+
+
+async def _anthropic_bodies(
+    messages: list[Message], *, replies: list[str] | None = None, augment: bool = False, **kwargs: Any
+) -> list[dict[str, Any]]:
+    bodies: list[dict[str, Any]] = []
+    queue = list(replies or ["ok"])
+
+    def _answer(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "type": "message",
+                "id": "msg_1",
+                "model": "claude-test",
+                "role": "assistant",
+                "content": [{"type": "text", "text": queue.pop(0)}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        )
+
+    provider = AnthropicProvider(
+        model="claude-test",
+        api_key=SecretStr("test-key"),
+        base_url="http://test",
+        transport=httpx.MockTransport(_answer),
+        structured_output="prompt_augmentation" if augment else "native",
+    )
+    try:
+        await provider.complete(messages, config=RuntimeConfig(max_tokens=64), **kwargs)
+    finally:
+        await provider.aclose()
+    return bodies
+
+
+# An earlier block keeps its own marker while the message's goes to the last
+# entry. The fixtures mark an assistant message's blocks only where the block drops.
+async def test_an_anthropic_assistant_block_keeps_its_own_marker() -> None:
+    [body] = await _anthropic_bodies(
+        [
+            UserMessage(content="How wide is Tycho?"),
+            AssistantMessage(
+                content=[
+                    TextBlock(text="Checking.", cache_breakpoint=CacheBreakpoint(ttl="long")),
+                    TextBlock(text="One moment."),
+                ],
+                tool_calls=[_CALL],
+                cache_breakpoint=CacheBreakpoint(ttl="short"),
+            ),
+            ToolMessage(content="85 km", tool_call_id="call_1"),
+        ]
+    )
+    assert [entry.get("cache_control") for entry in body["messages"][1]["content"]] == [
+        {"type": "ephemeral", "ttl": "1h"},
+        None,
+        {"type": "ephemeral", "ttl": "5m"},
+    ]
+
+
+async def test_an_anthropic_image_block_keeps_its_own_marker() -> None:
+    [body] = await _anthropic_bodies(
+        [
+            UserMessage(
+                content=[
+                    ImageBlock(source=_IMAGE, cache_breakpoint=CacheBreakpoint()),
+                    TextBlock(text="Which crater is this?"),
+                ]
+            )
+        ]
+    )
+    assert body["messages"][0]["content"] == [
+        {
+            "type": "image",
+            "source": {"type": "url", "url": "https://example.invalid/crater.png"},
+            "cache_control": {"type": "ephemeral"},
+        },
+        {"type": "text", "text": "Which crater is this?"},
+    ]
+
+
+# Fixture 110 counts tool, system and user entries. Tool results are the other
+# place a marker lands, inside the one user message a run of them collapses into.
+async def test_anthropic_tool_result_breakpoints_count_toward_the_limit() -> None:
+    calls = [ToolCall(id=f"call_{n}", name="lookup", arguments={}) for n in range(5)]
+    with pytest.raises(ProviderInvalidRequest, match="5 cache breakpoints; Anthropic accepts at most 4"):
+        await _anthropic_bodies(
+            [
+                UserMessage(content="How wide are these craters?"),
+                AssistantMessage(content="", tool_calls=calls),
+                *(
+                    ToolMessage(content="85 km", tool_call_id=c.id, cache_breakpoint=CacheBreakpoint())
+                    for c in calls
+                ),
+            ]
+        )
+
+
+# The fixtures leave the directive's text open and send one attempt. The block
+# brings its own separator, and a reask's longer message list leaves `system` as
+# the first attempt sent it, so the marked prefix still matches.
+async def test_the_anthropic_fallback_directive_stays_a_block_of_its_own_across_a_reask() -> None:
+    messages: list[Message] = [
+        SystemMessage(content="You study the Moon.", cache_breakpoint=CacheBreakpoint()),
+        SystemMessage(content="Answer in one word."),
+        UserMessage(content="Name a crater."),
+    ]
+    first, second = await _anthropic_bodies(
+        messages,
+        replies=["Tycho", '{"crater": "Tycho"}'],
+        augment=True,
+        response_schema=_CRATER_SCHEMA,
+        retry=LlmRetryConfig(
+            max_attempts=2, backoff=deterministic_backoff(0), reask=lambda _e: "Answer as JSON."
+        ),
+    )
+    *caller, directive = first["system"]
+    assert caller == [
+        {"type": "text", "text": "You study the Moon.\n\n", "cache_control": {"type": "ephemeral"}},
+        {"type": "text", "text": "Answer in one word."},
+    ]
+    assert set(directive) == {"type", "text"}
+    assert directive["text"].startswith("\n\n")
+    assert json.dumps(_CRATER_SCHEMA, sort_keys=True) in directive["text"]
+    assert second["system"] == first["system"]
+    assert [m["role"] for m in second["messages"]] == ["user", "assistant", "user"]
+    assert len(messages) == 3
+
+
+async def test_the_anthropic_fallback_directive_without_a_marked_system_message_extends_the_string() -> None:
+    [body] = await _anthropic_bodies(
+        [
+            SystemMessage(content="You study the Moon."),
+            UserMessage(content="Name a crater.", cache_breakpoint=CacheBreakpoint()),
+        ],
+        replies=['{"crater": "Tycho"}'],
+        augment=True,
+        response_schema=_CRATER_SCHEMA,
+    )
+    assert isinstance(body["system"], str)
+    assert body["system"].startswith("You study the Moon.\n\n")
+    assert "JSON Schema" in body["system"]
 
 
 # ---------------------------------------------------------------------------

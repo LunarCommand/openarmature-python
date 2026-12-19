@@ -1,7 +1,7 @@
 # Spec: helpers shared by the llm-provider §8.X wire mappings: the §6
 # response_schema normalization, the §5/§7 parse-and-validate step behind
-# structured_output_invalid, the §8.1.5.1 schema directive, and the §8
-# wire-byte canonicalizer.
+# structured_output_invalid, the §8.1.5.1 schema directive, the §3 lifetime class
+# of a cache breakpoint, and the §8 wire-byte canonicalizer.
 
 """Helpers shared by the bundled LLM providers."""
 
@@ -17,7 +17,7 @@ from pydantic import BaseModel, ValidationError
 from .._event_fields import _EventRequest
 from .._schema_violations import _clip, describe, model_violations, response_violations
 from ..errors import LlmProviderError, ProviderInvalidRequest, StructuredOutputInvalid
-from ..messages import Message, SystemMessage
+from ..messages import CacheBreakpoint, CacheTtl, Message, SystemMessage
 from ..provider import validate_response_schema
 from ..response import ParsedValue
 
@@ -204,6 +204,18 @@ def _augment_messages_with_schema_directive(
     return out
 
 
+# §3 *Markers on one element*: long beats short, and either beats no class.
+_CLASS_RANK: dict[CacheTtl | None, int] = {None: 0, "short": 1, "long": 2}
+
+
+# §3 *Markers on one element*: the markers landing on one element make one
+# breakpoint, with the longest class among them. A marker's class is its own ttl,
+# else the call's; None means no marker has one.
+def _breakpoint_class(markers: Sequence[CacheBreakpoint], call_ttl: CacheTtl | None) -> CacheTtl | None:
+    classes: list[CacheTtl | None] = [m.ttl if m.ttl is not None else call_ttl for m in markers]
+    return max(classes, key=_CLASS_RANK.__getitem__)
+
+
 # 0047 §8 wire-byte stability canonicalizer. Sorts dict keys at every nesting
 # level and preserves list ORDER, which is caller-supplied; object keys inside
 # arrays still sort via the dict branch. Applied at every user-supplied-dict
@@ -245,6 +257,7 @@ def parse_retry_after(value: str | None) -> float | None:
 
 __all__ = [
     "_augment_messages_with_schema_directive",
+    "_breakpoint_class",
     "_canonicalize_dict_keys",
     "_normalize_response_schema",
     "_parse_and_validate",
