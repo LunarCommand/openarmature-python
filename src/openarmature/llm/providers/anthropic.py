@@ -16,7 +16,8 @@ string. A response cut short with nothing left has ``""`` as its content.
 
 ``RuntimeConfig.max_tokens`` is required on every call. ``seed``,
 ``frequency_penalty`` and ``presence_penalty`` are rejected, since the Messages
-API has no such parameters.
+API has no such parameters. So is a call with more than four cache breakpoints,
+automatic caching counting as one, since the API accepts no more.
 
 A call with ``response_schema`` gets structured output in one of three ways,
 chosen by the ``structured_output`` constructor argument. ``"native"`` sends the
@@ -318,9 +319,9 @@ class AnthropicProvider(_ProviderBase[_AnthropicPlan]):
         # §8.2.5.1: beside a marked system message the directive goes after all the
         # caller's, in a block of its own. System messages lead the list (§5).
         directive = SystemMessage(content=_schema_directive(schema_dict))
-        return _AnthropicPlan(
-            messages=[*system, directive, *messages[len(system) :]], path=path, directive=directive
-        )
+        augmented = list(messages)
+        augmented.insert(len(system), directive)
+        return _AnthropicPlan(messages=augmented, path=path, directive=directive)
 
     def _stop_sequence_sent(self, body: Mapping[str, Any]) -> bool:
         stop = body.get("stop_sequences")

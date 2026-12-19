@@ -7,6 +7,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +16,9 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr, ValidationError
 
+from openarmature.graph.events import LlmCompletionEvent
 from openarmature.graph.middleware import deterministic_backoff
+from openarmature.graph.observer import ObserverEvent
 from openarmature.llm import (
     AnthropicProvider,
     AssistantMessage,
@@ -38,6 +42,7 @@ from openarmature.llm import (
     validate_tools,
 )
 from openarmature.llm.providers.openai import _message_to_wire
+from openarmature.observability.correlation import _reset_active_dispatch, _set_active_dispatch
 from openarmature.prompts import FilesystemPromptBackend, SamplingConfig
 from openarmature.prompts.hashing import compute_rendered_hash
 
@@ -407,14 +412,25 @@ _CRATER_SCHEMA: dict[str, Any] = {
 }
 
 
+# A reply of None answers with a 529. A caller expecting an error passes `bodies`
+# to see what was sent before it.
 async def _anthropic_bodies(
-    messages: list[Message], *, replies: list[str] | None = None, augment: bool = False, **kwargs: Any
+    messages: Sequence[Message],
+    *,
+    replies: Sequence[str | None] = ("ok",),
+    augment: bool = False,
+    cache: PromptCache | None = None,
+    bodies: list[dict[str, Any]] | None = None,
+    **kwargs: Any,
 ) -> list[dict[str, Any]]:
-    bodies: list[dict[str, Any]] = []
-    queue = list(replies or ["ok"])
+    sent: list[dict[str, Any]] = [] if bodies is None else bodies
+    queue = list(replies)
 
     def _answer(request: httpx.Request) -> httpx.Response:
-        bodies.append(json.loads(request.content))
+        sent.append(json.loads(request.content))
+        text = queue.pop(0)
+        if text is None:
+            return httpx.Response(529, json={"error": {"type": "overloaded_error", "message": "busy"}})
         return httpx.Response(
             200,
             json={
@@ -422,7 +438,7 @@ async def _anthropic_bodies(
                 "id": "msg_1",
                 "model": "claude-test",
                 "role": "assistant",
-                "content": [{"type": "text", "text": queue.pop(0)}],
+                "content": [{"type": "text", "text": text}],
                 "stop_reason": "end_turn",
                 "usage": {"input_tokens": 3, "output_tokens": 1},
             },
@@ -436,10 +452,30 @@ async def _anthropic_bodies(
         structured_output="prompt_augmentation" if augment else "native",
     )
     try:
-        await provider.complete(messages, config=RuntimeConfig(max_tokens=64), **kwargs)
+        await provider.complete(messages, config=RuntimeConfig(max_tokens=64, prompt_cache=cache), **kwargs)
     finally:
         await provider.aclose()
-    return bodies
+    return sent
+
+
+# The fixtures set the call's ttl beside markers on tools, system messages and user
+# messages only, and mark a string-content assistant message only with tool calls.
+async def test_anthropic_assistant_and_tool_message_markers_take_the_calls_ttl() -> None:
+    [body] = await _anthropic_bodies(
+        [
+            UserMessage(content="How wide is Tycho?"),
+            AssistantMessage(content="Let me check.", cache_breakpoint=CacheBreakpoint()),
+            UserMessage(content="Go on."),
+            AssistantMessage(content="", tool_calls=[_CALL], cache_breakpoint=CacheBreakpoint()),
+            ToolMessage(content="85 km", tool_call_id="call_1", cache_breakpoint=CacheBreakpoint()),
+        ],
+        cache=PromptCache(ttl="long"),
+    )
+    long = {"type": "ephemeral", "ttl": "1h"}
+    _, string_turn, _, tool_turn, results = body["messages"]
+    assert string_turn["content"] == [{"type": "text", "text": "Let me check.", "cache_control": long}]
+    assert [entry["cache_control"] for entry in tool_turn["content"]] == [long]
+    assert [entry["cache_control"] for entry in results["content"]] == [long]
 
 
 # An earlier block keeps its own marker while the message's goes to the last
@@ -504,6 +540,28 @@ async def test_anthropic_tool_result_breakpoints_count_toward_the_limit() -> Non
         )
 
 
+# The limit is checked on each attempt's own request. A check made once, against the
+# base config, would let the retry send five.
+async def test_an_override_that_takes_a_retry_over_the_anthropic_limit_is_rejected() -> None:
+    bodies: list[dict[str, Any]] = []
+    marked: list[Message] = [
+        SystemMessage(content=f"Lunar survey, part {n}.", cache_breakpoint=CacheBreakpoint())
+        for n in range(4)
+    ]
+    with pytest.raises(ProviderInvalidRequest, match="4 cache breakpoints and automatic caching"):
+        await _anthropic_bodies(
+            [*marked, UserMessage(content="Name a crater.")],
+            replies=[None, "ok"],
+            bodies=bodies,
+            retry=LlmRetryConfig(
+                max_attempts=2,
+                backoff=deterministic_backoff(0),
+                per_attempt_override=[RuntimeConfig(prompt_cache=PromptCache(automatic=True))],
+            ),
+        )
+    assert len(bodies) == 1
+
+
 # The fixtures leave the directive's text open and send one attempt. The block
 # brings its own separator, and a reask's longer message list leaves `system` as
 # the first attempt sent it, so the marked prefix still matches.
@@ -532,6 +590,36 @@ async def test_the_anthropic_fallback_directive_stays_a_block_of_its_own_across_
     assert json.dumps(_CRATER_SCHEMA, sort_keys=True) in directive["text"]
     assert second["system"] == first["system"]
     assert [m["role"] for m in second["messages"]] == ["user", "assistant", "user"]
+    assert len(messages) == 3
+
+
+# The body builder places the directive last wherever the plan holds it, so only the
+# event shows the plan's own order. The deque is a Sequence that cannot be sliced.
+async def test_the_anthropic_fallback_event_lists_the_directive_where_it_was_sent() -> None:
+    messages: deque[Message] = deque(
+        [
+            SystemMessage(content="You study the Moon.", cache_breakpoint=CacheBreakpoint()),
+            SystemMessage(content="Answer in one word."),
+            UserMessage(content="Name a crater."),
+        ]
+    )
+    events: list[ObserverEvent] = []
+    token = _set_active_dispatch(events.append)
+    try:
+        await _anthropic_bodies(
+            messages, replies=['{"crater": "Tycho"}'], augment=True, response_schema=_CRATER_SCHEMA
+        )
+    finally:
+        _reset_active_dispatch(token)
+    [event] = [e for e in events if isinstance(e, LlmCompletionEvent)]
+    first, second, directive, last = event.input_messages
+    assert [m["content"] for m in (first, second, last)] == [
+        "You study the Moon.",
+        "Answer in one word.",
+        "Name a crater.",
+    ]
+    assert directive["role"] == "system"
+    assert "JSON Schema" in directive["content"]
     assert len(messages) == 3
 
 
