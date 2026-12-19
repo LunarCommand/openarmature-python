@@ -86,9 +86,10 @@ Don't append that reply to a conversation you will send again: the next
 calls.
 
 **System messages** go to the request's top-level `system` field,
-joined in order with a blank line between them when there are several,
-and **tool results** travel as `tool_result` blocks inside a user
-message.
+joined in order with a blank line between them when there are several.
+When one carries a cache breakpoint, each goes out as a text block of
+its own instead (see [Prompt caching](#prompt-caching)). **Tool
+results** travel as `tool_result` blocks inside a user message.
 You build the conversation the same way as for any provider; the
 mapping happens on the wire.
 
@@ -209,7 +210,9 @@ the `structured_output` constructor argument:
   call on this path that turns `thinking` on through `extras`.
 - **`"prompt_augmentation"`** adds a directive holding the schema to
   the `system` prompt, and asks for nothing on the wire. Your message
-  list is not changed.
+  list is not changed. When a system message carries a cache
+  breakpoint, the directive goes in a block of its own after all of
+  your system messages, so the prefix you marked is the one cached.
 
 The `structured_output` property returns the configured value. Each
 call reports the one it took as `structured_output_path` on its typed
@@ -250,12 +253,32 @@ builds raises `ProviderInvalidRequest`. On a call without a
 `response_schema`, or on the other two paths, an `output_config` extra
 is sent as written.
 
+## Prompt caching
+
+Anthropic caches nothing unless a request asks for it. Turn on automatic
+caching for a call, or mark where a cached prefix ends:
+
+```python
+from openarmature.llm import CacheBreakpoint, PromptCache, RuntimeConfig, SystemMessage
+
+# Cache the whole prompt, moving forward as the conversation grows.
+config = RuntimeConfig(max_tokens=1024, prompt_cache=PromptCache(automatic=True))
+
+# Or cache up to a point you choose, for an hour.
+handbook = SystemMessage(
+    content="The lunar surface operations handbook...",
+    cache_breakpoint=CacheBreakpoint(ttl="long"),
+)
+```
+
+A request holds at most four breakpoints, automatic caching included, and
+`complete()` rejects a call that would send more. See
+[Prompt caching](../concepts/llms.md#on-anthropicprovider) for what each
+setting sends and Anthropic's rules for mixing lifetimes.
+
 ## Not supported yet
 
 - **Streaming.** Calls are atomic.
-- **Prompt caching settings.** The provider accepts
-  `RuntimeConfig.prompt_cache` and `cache_breakpoint` markers, and sends
-  nothing for them yet.
 - **`disable_parallel_tool_use` and `is_error`.** The first belongs
   inside the request's `tool_choice`, which is reserved, and the second
   on a `tool_result` block, which `ToolMessage` has no field for, so

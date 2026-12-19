@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any, Literal, cast, get_args
 from urllib.parse import quote, urlparse
 
@@ -54,6 +55,8 @@ from ..errors import (
 )
 from ..messages import (
     AssistantMessage,
+    CacheBreakpoint,
+    CacheTtl,
     ContentBlock,
     ForceTool,
     ImageBlock,
@@ -74,8 +77,10 @@ from ..response import FinishReason, ParsedValue, Response, RuntimeConfig, Usage
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import (
     _augment_messages_with_schema_directive,
+    _breakpoint_class,
     _canonicalize_dict_keys,
     _parse_and_validate,
+    _schema_directive,
     parse_retry_after,
 )
 from .openai import _extract_rejected_block_type
@@ -98,7 +103,9 @@ _SYNTHETIC_TOOL_DESCRIPTION = "Return the response as this tool's input, matchin
 # §8.2 adds `system`, which the mapping builds from the caller's system messages.
 # `stream` is managed on every call because every call fixes a stream mode, and
 # this mapping only sends atomic calls, so its managed value is false. The
-# declared realizations are managed only while set; `stop_sequences` merges.
+# declared realizations are managed only while the mapping produces them, which
+# for `cache_control` means `prompt_cache.automatic` is true; `stop_sequences`
+# merges.
 # `output_config` is managed member-wise on the native structured-output path,
 # by _merge_output_config, rather than through these arms.
 _ANTHROPIC_MANAGED_ARMS: dict[str, ManagedArm] = {
@@ -111,6 +118,7 @@ _ANTHROPIC_MANAGED_ARMS: dict[str, ManagedArm] = {
     "temperature": "reject",
     "top_p": "reject",
     "max_tokens": "reject",
+    "cache_control": "reject",
     "stop_sequences": "merge",
 }
 _ANTHROPIC_ALWAYS_MANAGED = frozenset({"model", "messages", "system", "tools", "tool_choice", "stream"})
@@ -118,6 +126,15 @@ _ANTHROPIC_ALWAYS_MANAGED = frozenset({"model", "messages", "system", "tools", "
 # §8.2.1: the Messages API has none of these parameters, and a quiet drop is
 # forbidden.
 _UNSUPPORTED_FIELDS = ("seed", "frequency_penalty", "presence_penalty")
+
+# §6 *Prompt caching*: Anthropic's value for each lifetime class.
+_TTL: dict[CacheTtl, str] = {"short": "5m", "long": "1h"}
+
+# §8.2.1 *The breakpoint limit*. Automatic caching takes one of the four.
+_MAX_BREAKPOINTS = 4
+
+# §8.2.1 *Cache breakpoints*: Anthropic refuses cache_control on these entries.
+_UNCACHEABLE_ENTRIES = frozenset({"thinking", "redacted_thinking"})
 
 # §8.2.2 stop_reason -> finish_reason. Anything else maps to "error".
 _FINISH_REASONS: dict[str, FinishReason] = {
@@ -151,7 +168,15 @@ class _AnthropicKeyAuth(httpx.Auth):
                 response.next_request.headers["x-api-key"] = "[redacted]"
 
 
-class AnthropicProvider(_ProviderBase[_StructuredPlan]):
+@dataclass(frozen=True)
+class _AnthropicPlan(_StructuredPlan):
+    # The system message in ``messages`` that holds the schema directive, when it
+    # has one of its own. The body builder finds it by identity, so it keeps its
+    # place in a reask's longer message list.
+    directive: SystemMessage | None = None
+
+
+class AnthropicProvider(_ProviderBase[_AnthropicPlan]):
     """Provider for the Anthropic Messages API.
 
     Args:
@@ -272,20 +297,30 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         *,
         tools: Sequence[Tool] | None,
         tool_choice: ToolChoice | None,
-    ) -> _StructuredPlan:
+    ) -> _AnthropicPlan:
         if schema_dict is None:
-            return _StructuredPlan(messages=messages, path=None)
+            return _AnthropicPlan(messages=messages, path=None)
         path = self._structured_output
         # §8.2.5.1: coercion is unavailable when the caller supplies tools. A
         # tool_choice of the caller's own is overridden by the forced synthetic
         # tool too, so it rules coercion out the same way.
         if path == "tool_coercion" and (tools or tool_choice is not None):
             path = "prompt_augmentation"
-        if path == "prompt_augmentation":
-            # §8.2.5.1: the caller's messages are left unchanged; the helper
-            # returns a copy, and the directive reaches the `system` field.
-            messages = _augment_messages_with_schema_directive(messages, schema_dict)
-        return _StructuredPlan(messages=messages, path=path)
+        if path != "prompt_augmentation":
+            return _AnthropicPlan(messages=messages, path=path)
+        # §8.2.5.1: the caller's messages are left unchanged, so both branches
+        # send a copy, and the directive reaches the `system` field.
+        system = [msg for msg in messages if isinstance(msg, SystemMessage)]
+        if not _any_marked(system):
+            return _AnthropicPlan(
+                messages=_augment_messages_with_schema_directive(messages, schema_dict), path=path
+            )
+        # §8.2.5.1: beside a marked system message the directive goes after all the
+        # caller's, in a block of its own. System messages lead the list (§5).
+        directive = SystemMessage(content=_schema_directive(schema_dict))
+        return _AnthropicPlan(
+            messages=[*system, directive, *messages[len(system) :]], path=path, directive=directive
+        )
 
     def _stop_sequence_sent(self, body: Mapping[str, Any]) -> bool:
         stop = body.get("stop_sequences")
@@ -305,7 +340,7 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         config: RuntimeConfig | None,
         schema_dict: dict[str, Any] | None,
         *,
-        plan: _StructuredPlan | None = None,
+        plan: _AnthropicPlan | None = None,
         tool_choice: ToolChoice | None = None,
         collision_hint: Callable[[str], str | None] | None = None,
     ) -> dict[str, Any]:
@@ -318,12 +353,15 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             if getattr(config, name) is not None:
                 raise ProviderInvalidRequest(f"{name} is not supported by the Anthropic Messages API")
         body: dict[str, Any] = {"model": self.model, "max_tokens": config.max_tokens}
-        system = [m.content for m in messages if isinstance(m, SystemMessage)]
+        call_ttl = config.prompt_cache.ttl if config.prompt_cache is not None else None
+        system = [m for m in messages if isinstance(m, SystemMessage)]
         if system:
-            body["system"] = "\n\n".join(system)
-        body["messages"] = _messages_to_wire(messages)
+            body["system"] = _system_to_wire(
+                system, directive=plan.directive if plan is not None else None, call_ttl=call_ttl
+            )
+        body["messages"] = _messages_to_wire(messages, call_ttl)
         if tools:
-            body["tools"] = [_tool_to_wire(t) for t in tools]
+            body["tools"] = [_tool_to_wire(t, call_ttl) for t in tools]
         if tool_choice is not None:
             body["tool_choice"] = _tool_choice_to_wire(tool_choice)
         if config.temperature is not None:
@@ -332,6 +370,11 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
             body["top_p"] = config.top_p
         if config.stop_sequences is not None:
             body["stop_sequences"] = config.stop_sequences
+        # §8.2.1 *Prompt caching*: Anthropic does not cache automatically unless
+        # asked, so automatic: false sends nothing, as does a ttl on its own.
+        if config.prompt_cache is not None and config.prompt_cache.automatic is True:
+            body["cache_control"] = _cache_control(call_ttl)
+        _check_breakpoint_limit(body)
         path = _structured_path(plan, schema_dict)
         if path == "native":
             # §8.2.5: the schema goes verbatim, and the GA field needs no beta header.
@@ -383,7 +426,7 @@ class AnthropicProvider(_ProviderBase[_StructuredPlan]):
         schema_dict: dict[str, Any] | None,
         schema_class: type[BaseModel] | None,
         *,
-        plan: _StructuredPlan | None = None,
+        plan: _AnthropicPlan | None = None,
     ) -> Response:
         stop_reason = payload.get("stop_reason")
         finish_reason: FinishReason = (
@@ -472,44 +515,148 @@ def _validate_base_url(base_url: str) -> str:
     return normalized
 
 
+def _any_marked(messages: Sequence[SystemMessage]) -> bool:
+    return any(msg.cache_breakpoint is not None for msg in messages)
+
+
+def _cache_control(lifetime: CacheTtl | None) -> dict[str, str]:
+    return {"type": "ephemeral"} if lifetime is None else {"type": "ephemeral", "ttl": _TTL[lifetime]}
+
+
+def _with_cache_control(
+    entry: dict[str, Any], markers: Sequence[CacheBreakpoint | None], call_ttl: CacheTtl | None
+) -> dict[str, Any]:
+    landed = [marker for marker in markers if marker is not None]
+    if not landed:
+        return entry
+    return {**entry, "cache_control": _cache_control(_breakpoint_class(landed, call_ttl))}
+
+
+# §8.2.1 *Marked user and assistant messages*: each entry carries its own block's
+# marker, and the message's marker lands on the last entry that can carry one. With
+# no such entry the message's marker sends nothing.
+def _mark_entries(
+    entries: Sequence[tuple[dict[str, Any], CacheBreakpoint | None]],
+    message_marker: CacheBreakpoint | None,
+    call_ttl: CacheTtl | None,
+) -> list[dict[str, Any]]:
+    last = max(
+        (idx for idx, (entry, _) in enumerate(entries) if entry["type"] not in _UNCACHEABLE_ENTRIES),
+        default=None,
+    )
+    return [
+        _with_cache_control(entry, (marker, message_marker if idx == last else None), call_ttl)
+        for idx, (entry, marker) in enumerate(entries)
+    ]
+
+
+# §8.2.1 *Marked system messages*: one text block per system message, so each
+# breakpoint stays where the caller put it, with texts that concatenate to the
+# joined string. §8.2.5.1: the directive's block comes last and brings its own
+# separator, so the caller's blocks are the ones a call without it sends.
+def _system_to_wire(
+    system: Sequence[SystemMessage], *, directive: SystemMessage | None, call_ttl: CacheTtl | None
+) -> str | list[dict[str, Any]]:
+    if not _any_marked(system):
+        return "\n\n".join(msg.content for msg in system)
+    caller = [msg for msg in system if msg is not directive]
+    last = len(caller) - 1
+    blocks = [
+        _with_cache_control(
+            {"type": "text", "text": msg.content if idx == last else f"{msg.content}\n\n"},
+            (msg.cache_breakpoint,),
+            call_ttl,
+        )
+        for idx, msg in enumerate(caller)
+    ]
+    if directive is not None:
+        blocks.append({"type": "text", "text": f"\n\n{directive.content}"})
+    return blocks
+
+
+# §8.2.1 *The breakpoint limit*: the count is of cache_control entries, so merged
+# markers count once and a marker that landed nowhere counts zero. It runs before
+# extras are applied, since an extras cache_control is not counted.
+def _check_breakpoint_limit(body: Mapping[str, Any]) -> None:
+    entries: list[dict[str, Any]] = [*body.get("tools", ())]
+    for content in (body.get("system"), *(msg["content"] for msg in body["messages"])):
+        if isinstance(content, list):
+            entries.extend(cast("list[dict[str, Any]]", content))
+    marked = sum("cache_control" in entry for entry in entries)
+    automatic = "cache_control" in body
+    if marked + automatic > _MAX_BREAKPOINTS:
+        raise ProviderInvalidRequest(
+            f"the request has {marked} cache breakpoints"
+            + (" and automatic caching, which takes one more" if automatic else "")
+            + f"; Anthropic accepts at most {_MAX_BREAKPOINTS} per request"
+        )
+
+
 # §8.2.1.2: each run of tool messages collapses into one user message of
 # tool_result blocks, in order. System messages go to the top-level field.
-def _messages_to_wire(messages: Sequence[Message]) -> list[dict[str, Any]]:
+def _messages_to_wire(messages: Sequence[Message], call_ttl: CacheTtl | None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     results: list[dict[str, Any]] = []
     for msg in messages:
         if isinstance(msg, SystemMessage):
             continue
         if isinstance(msg, ToolMessage):
-            results.append({"type": "tool_result", "tool_use_id": msg.tool_call_id, "content": msg.content})
+            results.append(
+                _with_cache_control(
+                    {"type": "tool_result", "tool_use_id": msg.tool_call_id, "content": msg.content},
+                    (msg.cache_breakpoint,),
+                    call_ttl,
+                )
+            )
             continue
         if results:
             out.append({"role": "user", "content": results})
             results = []
-        out.append(_user_to_wire(msg) if isinstance(msg, UserMessage) else _assistant_to_wire(msg))
+        out.append(
+            _user_to_wire(msg, call_ttl)
+            if isinstance(msg, UserMessage)
+            else _assistant_to_wire(msg, call_ttl)
+        )
     if results:
         out.append({"role": "user", "content": results})
     return out
 
 
-def _user_to_wire(msg: UserMessage) -> dict[str, Any]:
+# §8.2.1.1: a marked string goes out as a text block, so there is an entry to mark.
+# An unmarked one keeps the string form.
+def _string_to_wire(
+    content: str, marker: CacheBreakpoint | None, call_ttl: CacheTtl | None
+) -> str | list[dict[str, Any]]:
+    if marker is None:
+        return content
+    return _mark_entries([({"type": "text", "text": content}, None)], marker, call_ttl)
+
+
+def _user_to_wire(msg: UserMessage, call_ttl: CacheTtl | None) -> dict[str, Any]:
     if isinstance(msg.content, str):
-        return {"role": "user", "content": msg.content}
-    entries = [entry for block in msg.content if (entry := _content_block_to_wire(block)) is not None]
+        return {"role": "user", "content": _string_to_wire(msg.content, msg.cache_breakpoint, call_ttl)}
+    entries = [
+        (entry, block.cache_breakpoint)
+        for block in msg.content
+        if (entry := _content_block_to_wire(block)) is not None
+    ]
     if not entries:
         raise ProviderInvalidRequest(
             "user message: no content is left once its empty signed text blocks are dropped"
         )
-    return {"role": "user", "content": entries}
+    return {"role": "user", "content": _mark_entries(entries, msg.cache_breakpoint, call_ttl)}
 
 
-def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
+def _assistant_to_wire(msg: AssistantMessage, call_ttl: CacheTtl | None) -> dict[str, Any]:
     if isinstance(msg.content, str) and not msg.tool_calls:
-        return {"role": "assistant", "content": msg.content}
-    entries: list[dict[str, Any]] = []
+        return {
+            "role": "assistant",
+            "content": _string_to_wire(msg.content, msg.cache_breakpoint, call_ttl),
+        }
+    entries: list[tuple[dict[str, Any], CacheBreakpoint | None]] = []
     if isinstance(msg.content, str):
         if msg.content:
-            entries.append({"type": "text", "text": msg.content})
+            entries.append(({"type": "text", "text": msg.content}, None))
     else:
         for block in msg.content:
             if isinstance(block, ThinkingBlock):
@@ -517,20 +664,22 @@ def _assistant_to_wire(msg: AssistantMessage) -> dict[str, Any]:
                 # provider's, since Anthropic signs all of its own, and
                 # §3.1.7 strips a block another provider produced.
                 if block.signature:
-                    entries.append({"type": "thinking", "thinking": block.text, "signature": block.signature})
+                    thinking = {"type": "thinking", "thinking": block.text, "signature": block.signature}
+                    entries.append((thinking, None))
             elif isinstance(block, RedactedThinkingBlock):
-                entries.append({"type": "redacted_thinking", "data": block.data})
+                entries.append(({"type": "redacted_thinking", "data": block.data}, None))
             elif (entry := _content_block_to_wire(block)) is not None:
-                entries.append(entry)
+                entries.append((entry, block.cache_breakpoint))
     for call in msg.tool_calls or ():
-        entries.append({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments or {}})
+        tool_use = {"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments or {}}
+        entries.append((tool_use, None))
     # §3.1.7: a message the strip leaves empty is rejected, not sent empty.
     if not entries:
         raise ProviderInvalidRequest(
             "assistant message: no content is left once the blocks another provider produced "
             "are stripped, and it has no tool calls"
         )
-    return {"role": "assistant", "content": entries}
+    return {"role": "assistant", "content": _mark_entries(entries, msg.cache_breakpoint, call_ttl)}
 
 
 # §8.2.1.1. Anthropic signs no text blocks, so a TextBlock signature came from
@@ -552,8 +701,9 @@ def _content_block_to_wire(block: ContentBlock) -> dict[str, Any] | None:
     return {"type": "image", "source": source}
 
 
-def _tool_to_wire(tool: Tool) -> dict[str, Any]:
-    return {"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
+def _tool_to_wire(tool: Tool, call_ttl: CacheTtl | None) -> dict[str, Any]:
+    entry = {"name": tool.name, "description": tool.description, "input_schema": tool.parameters}
+    return _with_cache_control(entry, (tool.cache_breakpoint,), call_ttl)
 
 
 def _tool_choice_to_wire(tool_choice: ToolChoice) -> dict[str, Any]:
@@ -563,7 +713,7 @@ def _tool_choice_to_wire(tool_choice: ToolChoice) -> dict[str, Any]:
     return {"type": "any" if tool_choice == "required" else tool_choice}
 
 
-def _structured_path(plan: _StructuredPlan | None, schema_dict: dict[str, Any] | None) -> str | None:
+def _structured_path(plan: _AnthropicPlan | None, schema_dict: dict[str, Any] | None) -> str | None:
     if schema_dict is None:
         return None
     return plan.path if plan is not None else "native"

@@ -189,13 +189,7 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
     # ----- v0.19.0 spec-pin bump (v0.121.0 -> v0.122.0) -----------------
-    # Proposal 0129 (prompt caching) on the Anthropic mapping. Each row drops in
-    # the PR that builds what its fixture checks.
-    "108-anthropic-prompt-cache-setting": "Anthropic prompt caching not implemented (0129)",
-    "109-anthropic-cache-breakpoints": "Anthropic prompt caching not implemented (0129)",
-    "110-anthropic-cache-breakpoint-limit": "Anthropic prompt caching not implemented (0129)",
     "115-gemini-prompt-cache-sends-nothing": "Gemini provider not implemented (0038 not-yet)",
-    "116-anthropic-managed-cache-control": "Anthropic prompt caching not implemented (0129)",
 }
 
 # Per-case deferrals within an otherwise-activated fixture, keyed by
