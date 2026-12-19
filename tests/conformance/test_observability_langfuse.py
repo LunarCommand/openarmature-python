@@ -75,9 +75,26 @@ from .harness.langfuse_real_client import (
     langfuse_sdk_without_egress,
     prime_credential_on,
 )
+from .harness.llm_attribute_assertions import (
+    assert_attribute_does_not_contain,
+    assert_attribute_parses_as_messages,
+    assert_attribute_parses_as_object,
+    assert_attribute_truncation,
+    assert_attributes_absent,
+)
 from .harness.subgraph_placement import resolve_subgraphs
 from .harness.wire import match_by_named_keys
-from .test_observability import _assert_llm_spans, _reset_otel_global_tracer_provider
+from .test_observability import (
+    _assert_expected_error_if_present,
+    _assert_llm_spans,
+    _assert_observer_expectations,
+    _assert_span_tree_matches,
+    _check_payload_span_tree,
+    _exporter_roots,
+    _parse_typed_observers,
+    _reset_otel_global_tracer_provider,
+    _tools_from_spec,
+)
 
 CONFORMANCE_DIR = (
     Path(__file__).resolve().parents[2] / "openarmature-spec" / "spec" / "observability" / "conformance"
@@ -203,6 +220,9 @@ _LANGFUSE_FIXTURES = frozenset(
         # span's cache counts. Its Anthropic cases serve the mapping form of
         # `mock_llm`, and `llm_spans` composes an OTel observer.
         "162-langfuse-cache-usage-keys",
+        # 163 (proposal 0129): the cache settings and breakpoint locators on the typed
+        # event, the LLM span and the Generation, all read off one run per case.
+        "163-llm-prompt-cache-settings",
     }
 )
 
@@ -517,9 +537,8 @@ def _build_mock_llm_handler(responses: list[dict[str, Any]]) -> httpx.MockTransp
 
 _LlmProvider = OpenAIProvider | AnthropicProvider
 
-# The keys of `mock_llm`'s mapping form this harness applies. `capabilities`
-# is left out until a fixture on this runner sets it.
-_MOCK_LLM_MAPPING_KEYS = frozenset({"mapping", "responses"})
+# The keys of `mock_llm`'s mapping form this harness applies.
+_MOCK_LLM_MAPPING_KEYS = frozenset({"capabilities", "mapping", "responses"})
 
 
 def _build_mock_llm_provider(case: Mapping[str, Any]) -> _LlmProvider | None:
@@ -532,22 +551,35 @@ def _build_mock_llm_provider(case: Mapping[str, Any]) -> _LlmProvider | None:
     if not mock:
         return None
     mapping: str | None = None
+    capabilities: Mapping[str, Any] = {}
     if isinstance(mock, Mapping):
         mock_spec = cast("Mapping[str, Any]", mock)
         unread = sorted(set(mock_spec) - _MOCK_LLM_MAPPING_KEYS)
         assert not unread, f"mock_llm carries keys this harness does not apply: {unread}"
         mapping = cast("str | None", mock_spec.get("mapping"))
+        capabilities = cast("Mapping[str, Any]", mock_spec.get("capabilities") or {})
         responses = cast("list[dict[str, Any]]", mock_spec["responses"])
     else:
         responses = cast("list[dict[str, Any]]", mock)
     transport = _build_mock_llm_handler(responses)
     model = _resolve_llm_model(case)
+    # conformance-adapter §5.11: without `response_format` support the OpenAI
+    # mapping falls back to prompt augmentation.
+    unknown = sorted(set(capabilities) - {"supports_native_response_format"})
+    assert not unknown, f"mock_llm.capabilities carries keys this harness does not apply: {unknown}"
     if mapping == "anthropic":
+        assert not capabilities, "mock_llm.capabilities is applied to the OpenAI mapping only"
         return AnthropicProvider(
             model=model, api_key=SecretStr("test"), base_url="http://mock-llm.test", transport=transport
         )
     assert mapping is None, f"mock_llm names a mapping this harness does not build: {mapping!r}"
-    return OpenAIProvider(base_url="http://mock-llm.test", model=model, api_key="test", transport=transport)
+    return OpenAIProvider(
+        base_url="http://mock-llm.test",
+        model=model,
+        api_key="test",
+        transport=transport,
+        force_prompt_augmentation_fallback=capabilities.get("supports_native_response_format", True) is False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1275,6 +1307,7 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
         cast("str", case.get("name") or "<unnamed>"),
         case,
         handled_expected=_EXPECTED_DIRECTIVES,
+        handled_case=_GENERIC_CASE_DIRECTIVES,
     )
     _reject_unimplemented_assertions(
         fixture_stem or "<fixture>",
@@ -1425,12 +1458,16 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
     client = InMemoryLangfuseClient()
     observer = LangfuseObserver(client=client, **observer_kwargs)
     graph.attach_observer(observer)
-    # conformance-adapter §6.3: a case asserting `llm_spans` runs with an OTel
-    # observer composed beside the Langfuse one.
+    collectors, populates_caller_metadata = _parse_typed_observers(case)
+    assert not populates_caller_metadata, "this runner does not apply include_caller_metadata"
+    for collector in collectors.values():
+        graph.attach_observer(collector)
+    # conformance-adapter §6.3: a case asserting `llm_spans` or a `span_tree` runs
+    # with an OTel observer composed beside the Langfuse one.
     expected = cast("dict[str, Any]", case.get("expected") or {})
     span_exporter: Any = None
     otel_observer: Any = None
-    if "llm_spans" in expected:
+    if "llm_spans" in expected or "span_tree" in expected:
         from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: PLC0415
         from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: PLC0415
             InMemorySpanExporter,
@@ -1439,8 +1476,12 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
         from openarmature.observability.otel.observer import OTelObserver  # noqa: PLC0415
 
         span_exporter = InMemorySpanExporter()
-        otel_observer = OTelObserver(span_processor=SimpleSpanProcessor(span_exporter))
+        otel_observer = OTelObserver(
+            span_processor=SimpleSpanProcessor(span_exporter), **_observer_kwargs_for_case(case)
+        )
         graph.attach_observer(otel_observer)
+    else:
+        assert "otel_observer" not in case, "the case configures an OTel observer it asserts nothing about"
 
     # ---- Run
     correlation_id = cast("str | None", case.get("caller_correlation_id"))
@@ -1478,18 +1519,10 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
 
         # A structured_output_invalid failure (fixture 123) raises out of the
         # node; the failed Generation is still emitted (proposal 0058), and its
-        # ERROR level / statusMessage / response surface is asserted below. The
-        # §7 error category rides on the Generation's statusMessage (checked in
-        # _assert_observation), NOT on the outer NodeException (whose category
-        # is always "node_exception"), so category is not re-asserted here.
+        # ERROR level / statusMessage / response surface is asserted below.
         with pytest.raises(NodeException) as exc_info:
             await graph.invoke(initial_state_factory(), **invoke_kwargs)
-        expected_raised_from = expected_error.get("raised_from")
-        if expected_raised_from is not None:
-            assert exc_info.value.node_name == expected_raised_from, (
-                f"expected error raised_from: expected {expected_raised_from!r}, "
-                f"got {exc_info.value.node_name!r}"
-            )
+        _assert_expected_error_if_present(case, exc_info.value)
     else:
         await graph.invoke(initial_state_factory(), **invoke_kwargs)
     await graph.drain()
@@ -1500,16 +1533,32 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
 
     # ---- Assert
     if span_exporter is not None:
-        _assert_llm_spans(
-            span_exporter.get_finished_spans(), cast("list[dict[str, Any]]", expected["llm_spans"])
-        )
+        spans = span_exporter.get_finished_spans()
+        if "llm_spans" in expected:
+            _assert_llm_spans(spans, cast("list[dict[str, Any]]", expected["llm_spans"]))
+        if "span_tree" in expected:
+            expected_tree = cast("list[dict[str, Any]]", expected["span_tree"])
+            _assert_span_tree_matches(spans, _exporter_roots(spans), expected_tree)
+            _check_payload_span_tree(
+                spans,
+                expected_tree,
+                full_input_serialization=None,
+                assert_attributes_absent=assert_attributes_absent,
+                assert_attribute_parses_as_messages=assert_attribute_parses_as_messages,
+                assert_attribute_parses_as_object=assert_attribute_parses_as_object,
+                assert_attribute_does_not_contain=assert_attribute_does_not_contain,
+                assert_attribute_truncation=assert_attribute_truncation,
+            )
+    for name, expectations in cast("dict[str, Any]", expected.get("observers") or {}).items():
+        assert name in collectors, f"fixture references unknown observer {name!r}"
+        _assert_observer_expectations(name, collectors[name], expectations)
     # Single-trace fixtures use ``langfuse_trace:``; detached / multi-trace
     # fixtures use ``langfuse_traces:`` (a list). Branch on which the
     # fixture supplies.
     expected_invariants = cast("dict[str, Any]", expected.get("invariants") or {})
     if "langfuse_traces" in expected:
         _assert_multi_traces(client, expected, expected_invariants)
-    else:
+    elif "langfuse_trace" in expected:
         expected_trace = cast("dict[str, Any]", expected["langfuse_trace"])
         assert len(client.traces) == 1, f"expected exactly one Trace, got {len(client.traces)}"
         trace = next(iter(client.traces.values()))
@@ -2386,6 +2435,9 @@ def _build_node_body(
             llm_messages = _materialize_messages(messages_spec or [])
             response = await provider.complete(
                 cast("Sequence[Any]", llm_messages),
+                tools=_tools_from_spec(
+                    cast("list[dict[str, Any]] | None", (calls_llm_spec or {}).get("tools"))
+                ),
                 config=_runtime_config_from_spec(config_spec),
                 response_schema=response_schema,
             )
@@ -2843,8 +2895,14 @@ _EXPECTED_DIRECTIVES = frozenset(
         "langfuse_trace_absent_keys",
         "langfuse_traces",
         "llm_spans",
+        "observers",
+        "span_tree",
     }
 )
+
+# Case-level keys only `_run_case` reads: the typed-event collectors and the OTel
+# observer it composes. The hand-built runners must not inherit credit for them.
+_GENERIC_CASE_DIRECTIVES = _CASE_DIRECTIVES | frozenset({"otel_observer", "typed_observers"})
 
 # What each hand-built runner actually reads. Narrower than the generic set on
 # purpose: the isolation runner and 134 handle their own expectations and must not
@@ -2950,6 +3008,7 @@ _OBSERVATION_DIRECTIVES = frozenset(
         "metadata_absent",
         "model",
         "modelParameters",
+        "modelParameters_absent_keys",
         "name",
         "output",
         "prompt_entity_link",
@@ -3062,6 +3121,11 @@ def _assert_observation(
                 f"observation {actual.name!r} modelParameters.{key}: "
                 f"expected {value!r}, got {actual.model_parameters.get(key)!r}"
             )
+    for key in cast("list[str]", expected.get("modelParameters_absent_keys") or []):
+        assert key not in actual.model_parameters, (
+            f"observation {actual.name!r} modelParameters.{key} MUST be absent; "
+            f"got {actual.model_parameters[key]!r}"
+        )
     # conformance-adapter §8.4 (proposal 0127 §1.3 / §1.4): `usageDetails`
     # matches by the keys it names, and `usageDetails_absent_keys` names keys it
     # must lack.

@@ -1,6 +1,6 @@
 """Prompt-cache request settings: the types, their validation before a call
-sends anything, and the OpenAI and Anthropic mapping cases the conformance
-fixtures leave out."""
+sends anything, the OpenAI and Anthropic mapping cases the conformance
+fixtures leave out, and what the typed events say about them."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import hashlib
 import json
 import logging
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +16,7 @@ import httpx
 import pytest
 from pydantic import BaseModel, SecretStr, ValidationError
 
-from openarmature.graph.events import LlmCompletionEvent
+from openarmature.graph.events import LlmCompletionEvent, LlmFailedEvent, LlmRetryAttemptEvent
 from openarmature.graph.middleware import deterministic_backoff
 from openarmature.graph.observer import ObserverEvent
 from openarmature.llm import (
@@ -33,10 +33,12 @@ from openarmature.llm import (
     RuntimeConfig,
     SystemMessage,
     TextBlock,
+    ThinkingBlock,
     Tool,
     ToolCall,
     ToolMessage,
     UserMessage,
+    cache_breakpoint_locators,
     validate_message_list,
     validate_prompt_cache,
     validate_tools,
@@ -636,6 +638,120 @@ async def test_the_anthropic_fallback_directive_without_a_marked_system_message_
     assert isinstance(body["system"], str)
     assert body["system"].startswith("You study the Moon.\n\n")
     assert "JSON Schema" in body["system"]
+
+
+# ---------------------------------------------------------------------------
+# What the typed events report
+# ---------------------------------------------------------------------------
+
+
+async def _events_of(call: Awaitable[Any]) -> list[ObserverEvent]:
+    events: list[ObserverEvent] = []
+    token = _set_active_dispatch(events.append)
+    try:
+        await call
+    except ProviderInvalidRequest:
+        pass
+    finally:
+        _reset_active_dispatch(token)
+    return events
+
+
+# Fixture 163 marks one tool and text blocks only. An unmarked thinking block
+# still takes an index, and an image block and a tool message take a marker.
+def test_locators_name_each_marked_element_in_the_order_it_ends() -> None:
+    marker = CacheBreakpoint()
+    schema: dict[str, Any] = {"type": "object"}
+    tools = [
+        Tool(name="survey", description="d", parameters=schema),
+        Tool(name="lookup", description="d", parameters=schema, cache_breakpoint=marker),
+    ]
+    messages: list[Message] = [
+        SystemMessage(content="You study the Moon."),
+        UserMessage(
+            content=[TextBlock(text="Which crater?"), ImageBlock(source=_IMAGE, cache_breakpoint=marker)]
+        ),
+        AssistantMessage(
+            content=[
+                ThinkingBlock(text="Rays.", signature="sig"),
+                TextBlock(text="Checking.", cache_breakpoint=marker),
+            ],
+            tool_calls=[_CALL],
+            cache_breakpoint=marker,
+        ),
+        ToolMessage(content="85 km", tool_call_id="call_1", cache_breakpoint=marker),
+    ]
+    in_messages = ["messages[1].content[1]", "messages[2].content[1]", "messages[2]", "messages[3]"]
+    assert cache_breakpoint_locators(messages, tools) == ["tools[1]", *in_messages]
+    assert cache_breakpoint_locators(messages) == in_messages
+
+
+# Each attempt reports its own config, and the call's event the last attempt's.
+async def test_each_attempts_event_reports_its_own_prompt_cache() -> None:
+    events = await _events_of(
+        _anthropic_bodies(
+            [SystemMessage(content="s", cache_breakpoint=CacheBreakpoint()), UserMessage(content="u")],
+            replies=[None, "ok"],
+            cache=PromptCache(ttl="long"),
+            retry=LlmRetryConfig(
+                max_attempts=2,
+                backoff=deterministic_backoff(0),
+                per_attempt_override=[RuntimeConfig(prompt_cache=PromptCache(automatic=False))],
+            ),
+        )
+    )
+    attempts = [e for e in events if isinstance(e, LlmRetryAttemptEvent)]
+    [completion] = [e for e in events if isinstance(e, LlmCompletionEvent)]
+    assert [e.prompt_cache for e in attempts] == [{"ttl": "long"}, {"automatic": False}]
+    assert [e.cache_breakpoints for e in attempts] == [["messages[0]"], ["messages[0]"]]
+    assert completion.prompt_cache == {"automatic": False}
+
+
+# The directive's message shifts the user message's index, and a reask keeps both.
+async def test_anthropic_locators_count_the_directives_message() -> None:
+    events = await _events_of(
+        _anthropic_bodies(
+            [
+                SystemMessage(content="You study the Moon.", cache_breakpoint=CacheBreakpoint()),
+                UserMessage(content="Name a crater.", cache_breakpoint=CacheBreakpoint()),
+            ],
+            replies=["Tycho", '{"crater": "Tycho"}'],
+            augment=True,
+            response_schema=_CRATER_SCHEMA,
+            retry=LlmRetryConfig(
+                max_attempts=2, backoff=deterministic_backoff(0), reask=lambda _e: "Answer as JSON."
+            ),
+        )
+    )
+    attempts = [e for e in events if isinstance(e, LlmRetryAttemptEvent)]
+    assert [len(e.input_messages) for e in attempts] == [3, 5]
+    assert [e.cache_breakpoints for e in attempts] == [["messages[0]", "messages[2]"]] * 2
+
+
+# Fixture 163's pre-send case has a malformed ttl and no marker or tool.
+async def test_a_rejected_calls_event_lists_its_markers_and_only_its_sound_settings() -> None:
+    tool = Tool(name="lookup", description="d", parameters={"type": "object"}, cache_breakpoint=_MALFORMED)
+    events = await _events_of(
+        _anthropic_bodies(
+            [UserMessage(content="u", cache_breakpoint=_MALFORMED)],
+            tools=[tool],
+            cache=PromptCache.model_validate({"automatic": "true", "ttl": "short"}),
+        )
+    )
+    [event] = events
+    assert isinstance(event, LlmFailedEvent)
+    assert event.cache_breakpoints == ["tools[0]", "messages[0]"]
+    assert event.prompt_cache == {"ttl": "short"}
+
+
+# The event's fields are built before validation, so a bad tools entry must not
+# raise there and hide the message error and its event.
+async def test_a_bad_tools_entry_does_not_preempt_message_validation() -> None:
+    bad_tools: Any = [{"name": "lookup"}]
+    events = await _events_of(_anthropic_bodies([], tools=bad_tools))
+    [event] = events
+    assert isinstance(event, LlmFailedEvent)
+    assert event.error_category == "provider_invalid_request"
 
 
 # ---------------------------------------------------------------------------

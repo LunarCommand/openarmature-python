@@ -534,6 +534,16 @@ class LlmCompletionEvent:
     - ``request_extras``: the request's ``RuntimeConfig`` extras
       pass-through bag in native mapping form (not JSON-encoded).
       Empty mapping when no extras supplied.
+    - ``prompt_cache``: the ``RuntimeConfig.prompt_cache`` subfields
+      supplied for the request, keyed ``automatic`` and ``ttl``.
+      Absence-is-meaningful, as for ``request_params``. A malformed
+      subfield is left out. Empty mapping when none supplied.
+    - ``cache_breakpoints``: where the request's cache breakpoints
+      sit, one entry per marked element: ``"tools[i]"``,
+      ``"messages[i]"`` or ``"messages[i].content[j]"``, with message
+      indices counted in ``input_messages``. Empty list when nothing
+      is marked. A marker the provider sends nothing for is listed
+      too.
     - ``structured_output_path``: how the request asked for
       structured output when the call supplied a ``response_schema``.
       ``"native"`` when the schema constrained decoding,
@@ -634,6 +644,10 @@ class LlmCompletionEvent:
     # describes. Defaulted to None, the value for a call without a
     # response_schema, so a custom provider that never takes one need not set it.
     structured_output_path: str | None = None
+    # graph-engine §6 + observability §5.5.16. Defaulted, so a custom provider
+    # need not set them.
+    prompt_cache: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    cache_breakpoints: list[str] = field(default_factory=list[str])
 
 
 # graph-engine §6 + observability §5.5.7. Dispatched whenever `complete()`
@@ -740,6 +754,9 @@ class LlmFailedEvent:
     # graph-engine §6: as on LlmCompletionEvent, and None also when the request
     # this event describes was rejected before it was sent.
     structured_output_path: str | None = None
+    # graph-engine §6: as on LlmCompletionEvent.
+    prompt_cache: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    cache_breakpoints: list[str] = field(default_factory=list[str])
 
 
 # Python-internal per-attempt LLM event. NOT a spec-normative event type
@@ -775,8 +792,9 @@ class LlmRetryAttemptEvent:
       ``active_prompt`` / ``active_prompt_group`` mirror
       :class:`LlmCompletionEvent`, carried on every attempt.
     - request side (``input_messages`` / ``request_params`` /
-      ``request_extras`` / ``structured_output_path``): the same
-      fields as on :class:`LlmCompletionEvent`, describing the request
+      ``request_extras`` / ``prompt_cache`` / ``cache_breakpoints`` /
+      ``structured_output_path``): the same fields as on
+      :class:`LlmCompletionEvent`, describing the request
       this attempt sent. A retry's messages include the reask turns
       before it, and its config has the per-attempt override merged.
     - response side (``response_id`` / ``response_model`` / ``usage`` /
@@ -850,6 +868,10 @@ class LlmRetryAttemptEvent:
     # span renders as openarmature.llm.structured_output.path (observability
     # §5.5).
     structured_output_path: str | None = None
+    # This attempt's own settings and markers, which the OTel span renders
+    # (observability §5.5.16).
+    prompt_cache: Mapping[str, Any] = field(default_factory=dict[str, Any])
+    cache_breakpoints: list[str] = field(default_factory=list[str])
 
 
 # Spec: realizes graph-engine §6 + observability §5.5.9 -- the typed

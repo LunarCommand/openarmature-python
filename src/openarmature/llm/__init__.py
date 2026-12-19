@@ -25,7 +25,7 @@ classifiers don't have to reach into ``openarmature.llm.errors``.
 
 from typing import TYPE_CHECKING
 
-from ._event_fields import serialize_messages
+from ._event_fields import cache_breakpoint_locators, serialize_messages
 from .errors import (
     PROVIDER_AUTHENTICATION,
     PROVIDER_INVALID_MODEL,
@@ -140,6 +140,7 @@ __all__ = [
     "ToolMessage",
     "Usage",
     "UserMessage",
+    "cache_breakpoint_locators",
     "classify_http_error",
     "parse_retry_after",
     "serialize_messages",

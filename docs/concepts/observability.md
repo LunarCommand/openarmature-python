@@ -367,7 +367,8 @@ Three rules:
   caller key of the same name would overwrite one. The list grows
   with the spec mapping and currently includes `correlation_id`,
   `entry_node`, `spec_version`, `namespace`, `step`, `error_type`,
-  `error_message`, `token_budget`, and `token_budget_exceeded`. The
+  `error_message`, `token_budget`, `token_budget_exceeded`, and
+  `cache_breakpoints`. The
   authoritative set is `_RESERVED_KEY_NAMES` in
   `openarmature.observability.metadata`.
 - **Values** MUST be OTel-attribute-compatible scalars (`str`,
@@ -737,6 +738,21 @@ for structured output: `native` when the schema constrained decoding
 `tool_coercion` on Anthropic's synthetic-tool fallback, and
 `prompt_augmentation` on the
 [schema-directive fallback](llms.md#wire-paths-native-and-fallback).
+
+A call that sets [prompt caching](llms.md#prompt-caching) also carries what
+it asked for, which is what explains a cache miss:
+
+- `openarmature.llm.request.prompt_cache.automatic` and
+  `openarmature.llm.request.prompt_cache.ttl`: the two settings, each only
+  when the call set it.
+- `openarmature.llm.request.cache_breakpoints`: a string array naming each
+  marked element, as `tools[0]`, `messages[1]` or `messages[1].content[0]`.
+  Message indices count in the list as sent, so they include a schema
+  directive the fallback added. A marker the provider sends nothing for is
+  still listed.
+
+These are settings and positions, not content, so neither
+`disable_provider_payload` nor `disable_genai_semconv` removes them.
 
 **`gen_ai.*` (OpenTelemetry GenAI semantic conventions, default on).**
 Cross-vendor attribute names every LLM-aware backend reads
@@ -1117,7 +1133,8 @@ genuinely exist; they are `None` for every other category, where there
 was no response to record.
 
 The request-side fields (`input_messages`, `request_params`,
-`request_extras`) describe the request the outcome came from, not the
+`request_extras`, `prompt_cache`, `cache_breakpoints`) describe the
+request the outcome came from, not the
 arguments the caller passed. Under call-level retry that is the last
 attempt's request, with its reask turns and any `per_attempt_override`
 merged in. On the schema-directive fallback `input_messages` includes
@@ -1288,6 +1305,10 @@ for a runnable demo.
   parameters lifted by inclusion per §8.4.3), `usageDetails`, and
   `metadata.finish_reason` / `system` / `response_model` /
   `response_id`.
+- **Generation cache settings.** A call's prompt-cache settings are
+  `model_parameters` too, as `prompt_cache_automatic` and
+  `prompt_cache_ttl`, and the positions of its cache breakpoints are
+  `metadata.cache_breakpoints`. A failed call carries them as well.
 - **Generation usage.** Langfuse prices each `usageDetails` key as
   its own bucket, so prompt-cache tokens get keys of their own and
   `input` leaves them out: `input_cache_read` for cache reads,

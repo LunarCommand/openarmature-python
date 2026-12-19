@@ -1679,6 +1679,14 @@ class OTelObserver:
         # disable flag gates it.
         if event.structured_output_path is not None:
             attrs["openarmature.llm.structured_output.path"] = event.structured_output_path
+        # §5.5.16: settings and positions, so they are neither payload nor part of
+        # the GenAI semconv sets, and neither disable flag gates them.
+        if "automatic" in event.prompt_cache:
+            attrs["openarmature.llm.request.prompt_cache.automatic"] = event.prompt_cache["automatic"]
+        if "ttl" in event.prompt_cache:
+            attrs["openarmature.llm.request.prompt_cache.ttl"] = event.prompt_cache["ttl"]
+        if event.cache_breakpoints:
+            attrs["openarmature.llm.request.cache_breakpoints"] = list(event.cache_breakpoints)
         cid = current_correlation_id()
         if cid is not None:
             attrs["openarmature.correlation_id"] = cid
