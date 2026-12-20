@@ -1502,6 +1502,9 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
     # separately.  Branch out here so the linear ``await graph.invoke``
     # below stays focused on the common case.
     if "resume" in case:
+        unread = sorted({"llm_spans", "observers", "span_tree"} & set(expected))
+        unread += sorted({"otel_observer", "typed_observers"} & set(case))
+        assert not unread, f"the resume flow does not read these directives: {unread}"
         await _run_resume_case(
             case=case,
             graph=graph,
@@ -1549,6 +1552,7 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
                 assert_attribute_does_not_contain=assert_attribute_does_not_contain,
                 assert_attribute_truncation=assert_attribute_truncation,
             )
+    assert not collectors or expected.get("observers"), "the case asserts nothing about its typed observers"
     for name, expectations in cast("dict[str, Any]", expected.get("observers") or {}).items():
         assert name in collectors, f"fixture references unknown observer {name!r}"
         _assert_observer_expectations(name, collectors[name], expectations)
@@ -1566,6 +1570,11 @@ async def _run_case(case: Mapping[str, Any], *, fixture_stem: str | None = None)
         _assert_fields_absent(
             "langfuse_trace", trace, cast("list[str]", expected.get("langfuse_trace_absent_keys") or [])
         )
+    else:
+        # These read the Langfuse trace, so without one they would pass unchecked.
+        unread = sorted({"detached_trace_count", "invariants", "langfuse_trace_absent_keys"} & set(expected))
+        assert not unread, f"the case names no Langfuse trace for these to read: {unread}"
+        assert {"llm_spans", "observers", "span_tree"} & set(expected), "the case asserts nothing"
 
 
 async def _run_resume_case(

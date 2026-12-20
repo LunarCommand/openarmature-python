@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import ast
 import inspect
+from collections.abc import Callable
 from typing import Any, cast
 
 import pytest
+import yaml
 
 from . import test_observability as otel_runner
 from . import test_observability_langfuse as langfuse_runner
@@ -374,8 +376,6 @@ def test_load_bearing_langfuse_invariants_are_still_declared() -> None:
     # assert-something check is satisfied by that block's presence, and the
     # unknown-directive check never descends into `expected.invariants`. The
     # fixture reports green while asserting nothing it was activated for.
-    import yaml  # noqa: PLC0415
-
     declared: dict[str, set[str]] = {}
     for path in langfuse_runner._fixture_paths():  # noqa: SLF001
         spec = cast("dict[str, Any]", yaml.safe_load(path.read_text()))
@@ -496,3 +496,68 @@ def test_expected_wire_request_at_rejects(
         path="/v1/chat/completions",
         bindings={},
     )
+
+
+# ---------------------------------------------------------------------------
+# Checks the Langfuse and typed-event runners must not skip
+# ---------------------------------------------------------------------------
+
+
+def _fixture_case(prefix: str, select: Callable[[dict[str, Any]], bool]) -> dict[str, Any]:
+    [path] = [p for p in langfuse_runner._fixture_paths() if p.stem.startswith(prefix)]
+    cases = cast("list[dict[str, Any]]", yaml.safe_load(path.read_text())["cases"])
+    return next(case for case in cases if select(case))
+
+
+# Each `expected` here names nothing the runner can evaluate without a Langfuse
+# trace. Run on a case that does call a model, so only the guard can reject it.
+@pytest.mark.parametrize(
+    "expected",
+    [
+        {"invariants": {"never_true": True}, "observers": {}},
+        {"detached_trace_count": 99},
+        {"langfuse_trace_absent_keys": ["bogus"]},
+        {},
+    ],
+    ids=["invariants", "detached-trace-count", "absent-keys", "empty"],
+)
+async def test_a_langfuse_case_without_a_trace_cannot_pass_unchecked(expected: dict[str, Any]) -> None:
+    case = _fixture_case("163", lambda c: c["name"] == "block_locator_before_its_message")
+    del case["typed_observers"]
+    case["expected"] = expected
+    with pytest.raises(AssertionError, match="names no Langfuse trace|asserts nothing"):
+        await langfuse_runner._run_case(case)
+
+
+async def test_a_langfuse_case_must_assert_something_about_its_typed_observers() -> None:
+    case = _fixture_case("163", lambda c: c["name"] == "block_locator_before_its_message")
+    del case["expected"]["observers"]
+    with pytest.raises(AssertionError, match="typed observers"):
+        await langfuse_runner._run_case(case)
+
+
+async def test_a_resume_case_cannot_declare_checks_the_resume_flow_skips() -> None:
+    case = _fixture_case("037", lambda c: "resume" in c)
+    case["expected"] = {**(case.get("expected") or {}), "span_tree": [{"name": "no.such.span"}]}
+    with pytest.raises(AssertionError, match="resume flow does not read"):
+        await langfuse_runner._run_case(case)
+
+
+def test_an_events_exact_fields_and_tool_call_arguments_reject_an_extra_key() -> None:
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    from .test_observability import _event_fields_match  # noqa: PLC0415
+    from .test_retrieval_provider import _event_field_matches  # noqa: PLC0415
+
+    event = SimpleNamespace(
+        request_params={"dimensions": 8},
+        input_messages=[{"role": "assistant", "tool_calls": [{"id": "c", "arguments": {"a": 1, "b": 2}}]}],
+    )
+    for expected in ({}, {"dimensions": 8}):
+        assert _event_fields_match(event, {"request_params": expected}) is bool(expected)
+        assert _event_field_matches(event, "request_params", expected) is bool(expected)
+    for arguments in ({"a": 1}, {"a": 1, "b": 2}):
+        calls = [{"id": "c", "arguments": arguments}]
+        assert _event_fields_match(event, {"input_messages": [{"tool_calls": calls}]}) is (
+            len(arguments) == 2
+        )

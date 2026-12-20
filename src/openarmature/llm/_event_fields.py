@@ -4,10 +4,11 @@ settings."""
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, assert_never
+from typing import TYPE_CHECKING, Any, assert_never, cast
 
-from openarmature.observability.llm_event import serialize_tool_calls
+from openarmature.observability.llm_event import _sound_prompt_cache, serialize_tool_calls
 
 from .messages import (
     AssistantMessage,
@@ -19,11 +20,8 @@ from .messages import (
     ThinkingBlock,
     UserMessage,
 )
-from .provider import _is_cache_ttl
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
     from .messages import AssistantContentBlock, Message, Tool
     from .response import RuntimeConfig
 
@@ -163,6 +161,10 @@ def _request_extras_from_config(config: RuntimeConfig | None) -> dict[str, Any]:
 # observability §5.5.16: the order is the one the elements end in, so tools come
 # first and a message's blocks before the message. A marker counts wherever the
 # mapping puts it, one that sends nothing included.
+#
+# An event is described before its call is validated, so a wrongly shaped value is
+# passed over here and left for validation to report. An iterator of tools is one,
+# and reading it would use it up; any other iterable of them is sent, so it is read.
 def cache_breakpoint_locators(messages: Sequence[Message], tools: Sequence[Tool] | None = None) -> list[str]:
     """List where a request's cache breakpoints sit, in the shape the typed
     LLM events carry in ``cache_breakpoints``.
@@ -177,38 +179,29 @@ def cache_breakpoint_locators(messages: Sequence[Message], tools: Sequence[Tool]
             rendered from, so an index names the same message in both.
         tools: The tools passed to ``complete()``.
     """
-    # An entry that is not a Tool is left for validation, which runs after the
-    # first event fields are built.
+    sent_tools = tools if isinstance(tools, Iterable) and not isinstance(tools, Iterator) else ()
     locators = [
         f"tools[{idx}]"
-        for idx, tool in enumerate(tools or ())
+        for idx, tool in enumerate(sent_tools)
         if getattr(tool, "cache_breakpoint", None) is not None
     ]
     for idx, msg in enumerate(messages):
-        if not isinstance(msg.content, str):
+        content: object = msg.content
+        if isinstance(content, Sequence) and not isinstance(content, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             locators.extend(
                 f"messages[{idx}].content[{block_idx}]"
-                for block_idx, block in enumerate(msg.content)
+                for block_idx, block in enumerate(cast("Sequence[object]", content))
                 if isinstance(block, TextBlock | ImageBlock) and block.cache_breakpoint is not None
             )
-        if msg.cache_breakpoint is not None:
+        if getattr(msg, "cache_breakpoint", None) is not None:
             locators.append(f"messages[{idx}]")
     return locators
 
 
-# graph-engine §6: a null subfield counts as not supplied, and a malformed one is
-# left out, since the event of a call rejected for it is built from this too.
 def _prompt_cache_from_config(config: RuntimeConfig | None) -> dict[str, Any]:
     """Return the ``prompt_cache`` subfields the caller supplied."""
-    if config is None or config.prompt_cache is None:
-        return {}
-    out: dict[str, Any] = {}
-    automatic: object = config.prompt_cache.automatic
-    if isinstance(automatic, bool):
-        out["automatic"] = automatic
-    if _is_cache_ttl(config.prompt_cache.ttl):
-        out["ttl"] = config.prompt_cache.ttl
-    return out
+    settings: object = getattr(config, "prompt_cache", None)
+    return _sound_prompt_cache({name: getattr(settings, name, None) for name in ("automatic", "ttl")})
 
 
 @dataclass(frozen=True)

@@ -44,7 +44,12 @@ from openarmature.retrieval import (
 from ._deferral import skip_if_deferred
 from .harness import as_record_mapping, match_wire_body, read_trace
 from .harness.mock_messages import FixtureSchemaInvalid
-from .harness.wire import check_wire_includes_body, match_wire_includes
+from .harness.wire import (
+    EXACT_EVENT_FIELDS,
+    check_wire_includes_body,
+    match_wire_includes,
+    matches,
+)
 
 # The wire endpoint each mapping posts to, keyed by the fixture's ``mapping``
 # directive (None => the harness-internal default). The wire-capture assertion
@@ -573,13 +578,21 @@ def _contains_field_matches(actual: Any, expected: Any) -> bool:
     return bool(actual == expected)
 
 
+def _event_field_matches(event: Any, key: str, expected: Any) -> bool:
+    actual = getattr(event, key, None)
+    if key in EXACT_EVENT_FIELDS:
+        return matches(match_wire_body, actual, expected)
+    return _contains_field_matches(actual, expected)
+
+
 def _assert_contains_event(events: list[Any], expected: Mapping[str, Any]) -> None:
     """Assert each observer's contains_event against the collected events.
 
     ``contains_event`` names an event_type and a fields mapping; a collected
     event of that type must match every listed field. A scalar / null field uses
     equality; a mapping-valued field is a subset match against the event's record
-    field (e.g. ``usage: {input_tokens: 500}`` vs an ``EmbeddingUsage``).
+    field (e.g. ``usage: {input_tokens: 500}`` vs an ``EmbeddingUsage``), except
+    the fields in ``EXACT_EVENT_FIELDS``, which compare as whole values.
     """
     observers = cast("Mapping[str, Any]", expected.get("observers") or {})
     for obs_name, obs_expect in observers.items():
@@ -591,9 +604,7 @@ def _assert_contains_event(events: list[Any], expected: Mapping[str, Any]) -> No
         want_fields = cast("Mapping[str, Any]", contains.get("fields") or {})
         candidates = [e for e in events if type(e).__name__ == event_type]
         for event in candidates:
-            if all(
-                _contains_field_matches(getattr(event, key, None), val) for key, val in want_fields.items()
-            ):
+            if all(_event_field_matches(event, key, val) for key, val in want_fields.items()):
                 break
         else:
             raise AssertionError(

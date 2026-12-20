@@ -543,7 +543,7 @@ class LlmCompletionEvent:
       ``"messages[i]"`` or ``"messages[i].content[j]"``, with message
       indices counted in ``input_messages``. Empty list when nothing
       is marked. A marker the provider sends nothing for is listed
-      too.
+      too. A marker's own ``ttl`` is not recorded.
     - ``structured_output_path``: how the request asked for
       structured output when the call supplied a ``response_schema``.
       ``"native"`` when the schema constrained decoding,

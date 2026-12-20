@@ -901,9 +901,11 @@ in `LlmRetryConfig` is checked the same way. An override's
 What the cache did comes back on `response.usage`: `cached_tokens`
 counts input read from the cache, `cache_creation_tokens` input written
 to it, and `cache_creation_long_ttl_tokens` the part of those writes
-made with the long lifetime. `prompt_tokens` includes all of them. What
-the call asked for, its settings and where its breakpoints sit, is on its
-[span](observability.md#llm-provider-spans) and Langfuse Generation.
+made with the long lifetime. `prompt_tokens` includes all of them.
+
+The call's [span](observability.md#llm-provider-spans) and Langfuse
+Generation show what it asked for: its `prompt_cache` settings and where
+its breakpoints sit.
 
 ### On `OpenAIProvider`
 

@@ -78,7 +78,7 @@ from openarmature.observability.lineage import (
 from openarmature.observability.lineage import (
     stored_lineage as _stored_lineage,
 )
-from openarmature.observability.llm_event import _token_budget_evaluations
+from openarmature.observability.llm_event import _sound_prompt_cache, _token_budget_evaluations
 
 from .client import (
     ISOLATION_LEAKED,
@@ -183,9 +183,8 @@ def _observation_chain_on_path(
 # the request parameters. Neither is payload.
 def _generation_model_parameters(event: LlmCompletionEvent | LlmFailedEvent) -> dict[str, Any]:
     parameters: dict[str, Any] = dict(event.request_params or {})
-    for setting in ("automatic", "ttl"):
-        if setting in event.prompt_cache:
-            parameters[f"prompt_cache_{setting}"] = event.prompt_cache[setting]
+    for setting, value in _sound_prompt_cache(event.prompt_cache).items():
+        parameters[f"prompt_cache_{setting}"] = value
     return parameters
 
 

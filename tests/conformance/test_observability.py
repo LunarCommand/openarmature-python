@@ -57,7 +57,7 @@ from .adapter import build_graph, error_cause_category, raised_error_category  #
 from .harness import read_trace  # noqa: E402
 from .harness.mock_messages import message_for  # noqa: E402
 from .harness.subgraph_placement import resolve_subgraphs  # noqa: E402
-from .harness.wire import match_by_named_keys, match_wire_body  # noqa: E402
+from .harness.wire import EXACT_EVENT_FIELDS, match_by_named_keys, match_wire_body, matches  # noqa: E402
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
@@ -7951,11 +7951,6 @@ def _event_fields_absent_keys(event: Any, absent_spec: Mapping[str, Sequence[str
     return True
 
 
-# conformance-adapter §5.5 + §8.4: at these fields the written mapping is the
-# whole value, so `{}` asserts that the event carries no key.
-_EXACT_EVENT_FIELDS = frozenset({"prompt_cache", "request_extras", "request_params"})
-
-
 def _event_fields_match(event: Any, expected: Mapping[str, Any]) -> bool:
     """Return True when every key in ``expected`` matches the event's field.
 
@@ -7976,19 +7971,11 @@ def _event_fields_match(event: Any, expected: Mapping[str, Any]) -> bool:
                 f"{type(event).__name__}; check for typos in the fixture YAML"
             )
         actual = getattr(event, field_name)
-        if field_name in _EXACT_EVENT_FIELDS:
-            if not _matches(match_wire_body, actual, expected_value):
+        if field_name in EXACT_EVENT_FIELDS:
+            if not matches(match_wire_body, actual, expected_value):
                 return False
         elif not _value_matches(actual, expected_value):
             return False
-    return True
-
-
-def _matches(matcher: Callable[[Any, Any], None], actual: Any, expected: Any) -> bool:
-    try:
-        matcher(actual, expected)
-    except AssertionError:
-        return False
     return True
 
 
@@ -8029,7 +8016,7 @@ def _value_matches(actual: Any, expected: Any) -> bool:
                 return False
         return True
     if isinstance(expected, list) and any(isinstance(e, Mapping) for e in cast("list[Any]", expected)):
-        return _matches(match_by_named_keys, actual, expected)
+        return matches(match_by_named_keys, actual, expected)
     return bool(actual == expected)
 
 

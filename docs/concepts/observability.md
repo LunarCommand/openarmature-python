@@ -751,6 +751,10 @@ it asked for, which is what explains a cache miss:
   directive the fallback added. A marker the provider sends nothing for is
   still listed.
 
+A marker's own `ttl` is not recorded, so `CacheBreakpoint(ttl="long")` and
+`CacheBreakpoint()` look the same here, and `prompt_cache.ttl` is only the
+call's setting.
+
 These are settings and positions, not content, so neither
 `disable_provider_payload` nor `disable_genai_semconv` removes them.
 

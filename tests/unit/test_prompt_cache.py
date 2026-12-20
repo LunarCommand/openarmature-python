@@ -10,6 +10,7 @@ import logging
 from collections import deque
 from collections.abc import Awaitable, Sequence
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -744,14 +745,173 @@ async def test_a_rejected_calls_event_lists_its_markers_and_only_its_sound_setti
     assert event.prompt_cache == {"ttl": "short"}
 
 
-# The event's fields are built before validation, so a bad tools entry must not
-# raise there and hide the message error and its event.
-async def test_a_bad_tools_entry_does_not_preempt_message_validation() -> None:
-    bad_tools: Any = [{"name": "lookup"}]
-    events = await _events_of(_anthropic_bodies([], tools=bad_tools))
+def _holding(model: Any, name: str, value: Any) -> Any:
+    # The models validate at construction, not on assignment.
+    setattr(model, name, value)
+    return model
+
+
+# The event's fields are built before validation, so a wrongly shaped value must not
+# raise there and hide the validation error and its event.
+@pytest.mark.parametrize(
+    ("messages", "kwargs"),
+    [
+        ([], {"tools": [{"name": "lookup"}]}),
+        ([], {"tools": 5}),
+        ([], {"config": _holding(RuntimeConfig(), "prompt_cache", {"ttl": "short"})}),
+        ([UserMessage(content="u"), _holding(SystemMessage(content="s"), "content", None)], {}),
+        ([SimpleNamespace(role="tool", content="85 km", tool_call_id="call_1")], {}),
+    ],
+    ids=["tools-entry", "tools-int", "prompt-cache-dict", "content-none", "message-like"],
+)
+async def test_a_wrongly_shaped_value_does_not_preempt_validation(
+    messages: list[Any], kwargs: dict[str, Any]
+) -> None:
+    bodies: list[dict[str, Any]] = []
+    events: list[ObserverEvent] = []
+    provider = _provider(_capturing(bodies))
+    token = _set_active_dispatch(events.append)
+    try:
+        with pytest.raises(ProviderInvalidRequest):
+            await provider.complete(messages, **kwargs)
+    finally:
+        _reset_active_dispatch(token)
+        await provider.aclose()
+    assert bodies == []
     [event] = events
     assert isinstance(event, LlmFailedEvent)
-    assert event.error_category == "provider_invalid_request"
+
+
+# Validation would read a one-shot iterator to its end, and the call would go out
+# with no tools.
+@pytest.mark.parametrize("vendor", ["openai", "anthropic"])
+async def test_a_tools_iterator_is_rejected_before_sending(vendor: str) -> None:
+    bodies: list[dict[str, Any]] = []
+    events: list[ObserverEvent] = []
+    tool = Tool(name="lookup", description="d", parameters={"type": "object"})
+    tools: Any = (t for t in [tool])
+    provider: OpenAIProvider | AnthropicProvider = (
+        _provider(_capturing(bodies))
+        if vendor == "openai"
+        else AnthropicProvider(
+            model="claude-test", api_key=SecretStr("test-key"), transport=_capturing(bodies)
+        )
+    )
+    token = _set_active_dispatch(events.append)
+    try:
+        with pytest.raises(ProviderInvalidRequest, match=r"tools: .*\(got generator\)"):
+            await provider.complete(
+                [UserMessage(content="u")], tools=tools, config=RuntimeConfig(max_tokens=64)
+            )
+    finally:
+        _reset_active_dispatch(token)
+        await provider.aclose()
+    assert bodies == []
+    [event] = events
+    assert isinstance(event, LlmFailedEvent)
+    assert list(tools) == [tool]
+
+
+# A dict view is no Sequence, but it can be read again, so its tools are sent and the
+# event has to list their markers.
+async def test_a_marked_tool_in_a_dict_view_is_sent_and_reported() -> None:
+    bodies: list[dict[str, Any]] = []
+    events: list[ObserverEvent] = []
+    tool = Tool(
+        name="lookup", description="d", parameters={"type": "object"}, cache_breakpoint=CacheBreakpoint()
+    )
+    tools: Any = {"lookup": tool}.values()
+    provider = _provider(_capturing(bodies))
+    token = _set_active_dispatch(events.append)
+    try:
+        await provider.complete([UserMessage(content="u")], tools=tools)
+    finally:
+        _reset_active_dispatch(token)
+        await provider.aclose()
+    [body] = bodies
+    assert [t["function"]["name"] for t in body["tools"]] == ["lookup"]
+    [completion] = [e for e in events if isinstance(e, LlmCompletionEvent)]
+    assert completion.cache_breakpoints == ["tools[0]"]
+
+
+# A custom provider fills the field itself. Whatever it holds, the span and the
+# Generation must still appear, carrying only the values that are settings.
+@pytest.mark.parametrize(
+    ("prompt_cache", "shown"),
+    [
+        (None, {}),
+        ({"automatic": True, "ttl": None}, {"automatic": True}),
+        ({"automatic": "yes", "ttl": "short"}, {"ttl": "short"}),
+        ({"automatic": False, "ttl": "the caller's own words"}, {"automatic": False}),
+        (PromptCache(ttl="long"), {}),
+    ],
+    ids=["none", "null-ttl", "malformed-automatic", "malformed-ttl", "not-a-mapping"],
+)
+async def test_observers_render_only_sound_cache_settings(prompt_cache: Any, shown: dict[str, Any]) -> None:
+    pytest.importorskip("opentelemetry.sdk.trace")
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor  # noqa: PLC0415
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter  # noqa: PLC0415
+
+    from openarmature.graph import END, GraphBuilder, State  # noqa: PLC0415
+    from openarmature.observability.correlation import current_dispatch  # noqa: PLC0415
+    from openarmature.observability.langfuse import InMemoryLangfuseClient, LangfuseObserver  # noqa: PLC0415
+    from openarmature.observability.otel import OTelObserver  # noqa: PLC0415
+
+    class Survey(State):
+        crater: str = ""
+
+    async def ask(_state: Any) -> dict[str, str]:
+        dispatch = current_dispatch()
+        assert dispatch is not None
+        request: dict[str, Any] = {
+            "invocation_id": "run",
+            "correlation_id": None,
+            "node_name": "ask",
+            "namespace": ("ask",),
+            "attempt_index": 0,
+            "fan_out_index": None,
+            "branch_name": None,
+            "provider": "custom",
+            "model": "m",
+            "latency_ms": 1.0,
+            "input_messages": [],
+            "request_params": {},
+            "request_extras": {},
+            "prompt_cache": prompt_cache,
+            "active_prompt": None,
+            "active_prompt_group": None,
+            "call_id": "call",
+        }
+        dispatch(LlmRetryAttemptEvent(**request, llm_attempt_index=0))
+        dispatch(
+            LlmCompletionEvent(
+                **request,
+                response_id=None,
+                response_model=None,
+                usage=None,
+                finish_reason="stop",
+                output_content="Tycho",
+            )
+        )
+        return {"crater": "Tycho"}
+
+    graph = GraphBuilder(Survey).add_node("ask", ask).add_edge("ask", END).set_entry("ask").compile()
+    exporter = InMemorySpanExporter()
+    otel = OTelObserver(span_processor=SimpleSpanProcessor(exporter))
+    client = InMemoryLangfuseClient()
+    graph.attach_observer(otel)
+    graph.attach_observer(LangfuseObserver(client=client))
+    await graph.invoke(Survey())
+    await graph.drain()
+    otel.shutdown()
+
+    [span] = [s for s in exporter.get_finished_spans() if s.name == "openarmature.llm.complete"]
+    prefix = "openarmature.llm.request.prompt_cache."
+    on_span = {k.removeprefix(prefix): v for k, v in (span.attributes or {}).items() if k.startswith(prefix)}
+    assert on_span == shown
+    [trace] = client.traces.values()
+    [generation] = [o for o in trace.observations if o.type == "generation"]
+    assert generation.model_parameters == {f"prompt_cache_{name}": value for name, value in shown.items()}
 
 
 # ---------------------------------------------------------------------------

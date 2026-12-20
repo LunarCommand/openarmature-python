@@ -40,7 +40,7 @@ Violations raise ``provider_invalid_request``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Protocol, cast, get_args
 from urllib.parse import unquote
 
@@ -201,7 +201,13 @@ def validate_message_list(messages: Sequence[Message]) -> None:
 def validate_tools(tools: Sequence[Tool] | None) -> None:
     """Validate tool-list invariants. Tool names MUST be unique
     within a single ``complete()`` call, and each tool's cache
-    breakpoint ``ttl`` is ``"short"``, ``"long"`` or ``None``."""
+    breakpoint ``ttl`` is ``"short"``, ``"long"`` or ``None``. An
+    iterator, such as a generator, is rejected: pass a list."""
+    # Checking an iterator's tools would use it up and leave the request none.
+    if isinstance(tools, Iterator):
+        raise ProviderInvalidRequest(
+            f"tools: MUST be a list or other sequence, not an iterator (got {type(tools).__name__})"
+        )
     if not tools:
         return
     seen: set[str] = set()
