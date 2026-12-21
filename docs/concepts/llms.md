@@ -882,7 +882,8 @@ messages = [
 A marker with no `ttl` of its own takes the call's `prompt_cache.ttl`,
 and with neither, the provider's default. Markers that land on the same
 place, as when a marked message's last block is marked too, make one
-breakpoint with the longer lifetime.
+breakpoint with the longer lifetime. On OpenAI a breakpoint has no
+lifetime of its own; see [On `OpenAIProvider`](#on-openaiprovider).
 
 A provider that cannot honor a setting sends nothing for it rather than
 failing the call. Two things can still get a call rejected before it is
@@ -914,8 +915,8 @@ its breakpoints sit.
 | `automatic=False` | `prompt_cache_options.mode: "explicit"` |
 | `automatic=True` | nothing, since OpenAI caches automatically by default |
 | `ttl="short"` | `prompt_cache_options.ttl: "30m"` |
-| `ttl="long"` | nothing on the request, `"12h"` on each breakpoint without its own `ttl` |
-| a marker | `prompt_cache_breakpoint: {"mode": "explicit", "ttl": ...}` on a content part, with `"30m"` or `"12h"`, or no `ttl` when neither the marker nor the call sets one |
+| `ttl="long"` | nothing, since Chat Completions has no longer lifetime |
+| a marker | `prompt_cache_breakpoint: {"mode": "explicit"}` on a content part, with no `ttl` |
 
 Breakpoints go on content parts, which leads to a few rules:
 
@@ -942,12 +943,11 @@ send nothing on the request, so only they are safe in a config shared
 with such a server. A marker's breakpoint is always sent, so a marked
 call fails there.
 
-OpenAI's Chat Completions endpoint also rejects a `ttl` on a breakpoint
-as an unknown parameter. A breakpoint carries one whenever its marker or
-the call has a lifetime class, so on OpenAI, mark with
-`CacheBreakpoint()` and leave `prompt_cache.ttl` unset. The lifetime of
-the entries a call writes can still be set to 30 minutes with
-`ttl="short"` when no message or block is marked.
+A breakpoint never carries a `ttl`, since Chat Completions rejects one.
+The entries a call writes take the request's lifetime, which is 30
+minutes whether `ttl="short"` sets it or OpenAI's default does. A
+`ttl="long"` call gets the same 30 minutes, and its span and Generation
+still show `long`.
 
 `prompt_cache_options` is managed while the provider produces it (see
 [Provider-specific extras](#provider-specific-extras)): an extras value

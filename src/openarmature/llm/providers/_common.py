@@ -208,9 +208,9 @@ def _augment_messages_with_schema_directive(
 _CLASS_RANK: dict[CacheTtl | None, int] = {None: 0, "short": 1, "long": 2}
 
 
-# §3 *Markers on one element*: the markers landing on one element make one
-# breakpoint, with the longest class among them. A marker's class is its own ttl,
-# else the call's; None means no marker has one.
+# §3 *Markers on one element*: where breakpoints take a lifetime, the markers
+# landing on one element make one breakpoint with the longest class among them. A
+# marker's class is its own ttl, else the call's; None means no marker has one.
 def _breakpoint_class(markers: Sequence[CacheBreakpoint], call_ttl: CacheTtl | None) -> CacheTtl | None:
     classes: list[CacheTtl | None] = [m.ttl if m.ttl is not None else call_ttl for m in markers]
     return max(classes, key=_CLASS_RANK.__getitem__)

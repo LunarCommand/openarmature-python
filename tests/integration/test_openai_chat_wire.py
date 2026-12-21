@@ -1,16 +1,20 @@
-"""Integration tests for the OpenAI chat wire mapping's structured-output paths.
+"""Integration tests for the OpenAI chat wire mapping: the structured-output
+paths and prompt caching.
 
 Gated by the ``OPENAI_API_KEY`` env var: the tests run only when it is set.
 Skipped in CI and local runs that don't have it in scope; runs end-to-end
 against the live ``/v1/chat/completions`` endpoint when invoked with the key set.
 
 ``base_url`` is read from ``OPENAI_BASE_URL`` (default ``https://api.openai.com``,
-origin only), and the bound model from ``OPENAI_CHAT_MODEL`` (default
-``gpt-4o-mini``). The model must support strict structured outputs and accept
-``max_tokens`` and ``temperature``, which rules out the reasoning models.
+origin only). The structured-output tests bind the model from
+``OPENAI_CHAT_MODEL`` (default ``gpt-4o-mini``). It must support strict
+structured outputs and accept ``max_tokens`` and ``temperature``, so the
+reasoning models are out. The prompt-cache test binds ``OPENAI_CACHE_MODEL``
+(default ``gpt-5.6-luna``), which must accept the prompt-cache request fields.
 
-Each call runs inside a one-node graph with an observer collecting the LLM
-events, since the provider dispatches them only inside an invocation.
+The structured-output calls run inside a one-node graph with an observer
+collecting the LLM events, since the provider dispatches them only inside an
+invocation.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ import os
 from collections.abc import Mapping
 from typing import Any
 
+import httpx
 import pytest
 
 from openarmature.graph import (
@@ -32,9 +37,12 @@ from openarmature.graph import (
     State,
 )
 from openarmature.llm import (
+    CacheBreakpoint,
     OpenAIProvider,
+    PromptCache,
     RuntimeConfig,
     StructuredOutputInvalid,
+    SystemMessage,
     UserMessage,
 )
 from openarmature.observability import STRUCTURED_OUTPUT_SCHEMA_NOT_HONORED, event_name_of
@@ -42,6 +50,7 @@ from openarmature.observability import STRUCTURED_OUTPUT_SCHEMA_NOT_HONORED, eve
 _API_KEY = os.environ.get("OPENAI_API_KEY")
 _BASE_URL = os.environ.get("OPENAI_BASE_URL", "https://api.openai.com")
 _CHAT_MODEL = os.environ.get("OPENAI_CHAT_MODEL", "gpt-4o-mini")
+_CACHE_MODEL = os.environ.get("OPENAI_CACHE_MODEL", "gpt-5.6-luna")
 
 requires_openai = pytest.mark.skipif(
     not _API_KEY, reason="Requires OPENAI_API_KEY (live OpenAI-compatible key)"
@@ -188,3 +197,60 @@ async def test_a_truncated_native_reply_logs_no_schema_not_honored_record(
     assert failed.error_category == "structured_output_invalid"
     assert failed.structured_output_path == "native"
     assert [r for r in caplog.records if event_name_of(r) == STRUCTURED_OUTPUT_SCHEMA_NOT_HONORED] == []
+
+
+# Long enough for OpenAI to cache; it skips short prompts.
+_HANDBOOK = " ".join(
+    f"Section {i}: the lunar surface operations handbook says crews check suit seals, "
+    "radio links and rover batteries before every moonwalk near the crater rim."
+    for i in range(1, 46)
+)
+
+
+class _BodyRecorder(httpx.AsyncHTTPTransport):
+    """Keeps each chat request's JSON body, never its headers."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.bodies: list[dict[str, Any]] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            self.bodies.append(json.loads(request.content))
+        return await super().handle_async_request(request)
+
+
+@pytest.mark.integration
+@requires_openai
+async def test_a_long_lived_breakpoint_on_a_short_lived_call_is_accepted() -> None:
+    """A system message marked with a long-lived cache breakpoint, on a call
+    asking for the short lifetime, is accepted and writes or reads the cache."""
+    recorder = _BodyRecorder()
+    provider = OpenAIProvider(
+        base_url=_BASE_URL, model=_CACHE_MODEL, api_key=str(_API_KEY), transport=recorder, timeout=90.0
+    )
+    try:
+        response = await provider.complete(
+            [
+                SystemMessage(content=_HANDBOOK, cache_breakpoint=CacheBreakpoint(ttl="long")),
+                UserMessage(content="In one word, what do crews check before a moonwalk?"),
+            ],
+            config=RuntimeConfig(prompt_cache=PromptCache(ttl="short")),
+        )
+    finally:
+        await provider.aclose()
+
+    # llm-provider §8.1.1: Chat Completions rejects a breakpoint carrying a ttl, so
+    # the call raising is the regression this test exists for. The body checks
+    # keep it from passing on a request that lost the breakpoint or the lifetime.
+    # Mutation-tested against the live API: a ttl on the breakpoint fails the call
+    # (ProviderInvalidRequest, unknown parameter), and dropping the breakpoint or
+    # the request lifetime fails the body checks.
+    [body] = recorder.bodies
+    assert body["messages"][0]["content"] == [
+        {"type": "text", "text": _HANDBOOK, "prompt_cache_breakpoint": {"mode": "explicit"}}
+    ]
+    assert body.get("prompt_cache_options") == {"ttl": "30m"}
+    assert response.usage is not None
+    # A rerun inside the lifetime reads what an earlier run wrote, so either counts.
+    assert (response.usage.cache_creation_tokens or 0) + (response.usage.cached_tokens or 0) > 0

@@ -325,11 +325,12 @@ async def test_an_override_prompt_cache_reaches_the_retry_request() -> None:
 
 def test_a_marked_assistant_string_with_tool_calls_sends_one_part() -> None:
     wire = _message_to_wire(
-        AssistantMessage(content="Checking.", tool_calls=[_CALL], cache_breakpoint=CacheBreakpoint()),
-        call_ttl="short",
+        AssistantMessage(
+            content="Checking.", tool_calls=[_CALL], cache_breakpoint=CacheBreakpoint(ttl="long")
+        )
     )
     assert wire["content"] == [
-        {"type": "text", "text": "Checking.", "prompt_cache_breakpoint": {"mode": "explicit", "ttl": "30m"}}
+        {"type": "text", "text": "Checking.", "prompt_cache_breakpoint": {"mode": "explicit"}}
     ]
     assert [call["id"] for call in wire["tool_calls"]] == ["call_1"]
 
