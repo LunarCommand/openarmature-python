@@ -140,7 +140,11 @@ from openarmature.observability.lineage import (
     is_strict_prefix,
 )
 from openarmature.observability.lineage import stored_lineage as _stored_lineage
-from openarmature.observability.llm_event import _token_budget_evaluations, serialize_tool_calls
+from openarmature.observability.llm_event import (
+    _sound_prompt_cache,
+    _token_budget_evaluations,
+    serialize_tool_calls,
+)
 
 # §7 (proposal 0083): the vendor-neutral token-budget WARNING log surface.
 # The logger name is our choice (the spec doesn't pin one). The OTLP log
@@ -1679,6 +1683,15 @@ class OTelObserver:
         # disable flag gates it.
         if event.structured_output_path is not None:
             attrs["openarmature.llm.structured_output.path"] = event.structured_output_path
+        # §5.5.16: settings and positions, so they are neither payload nor part of
+        # the GenAI semconv sets, and neither disable flag gates them.
+        prompt_cache = _sound_prompt_cache(event.prompt_cache)
+        if "automatic" in prompt_cache:
+            attrs["openarmature.llm.request.prompt_cache.automatic"] = prompt_cache["automatic"]
+        if "ttl" in prompt_cache:
+            attrs["openarmature.llm.request.prompt_cache.ttl"] = prompt_cache["ttl"]
+        if event.cache_breakpoints:
+            attrs["openarmature.llm.request.cache_breakpoints"] = list(event.cache_breakpoints)
         cid = current_correlation_id()
         if cid is not None:
             attrs["openarmature.correlation_id"] = cid

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -23,6 +24,24 @@ def serialize_tool_calls(tool_calls: Sequence[ToolCall]) -> list[dict[str, Any]]
     the encoding can't drift between them.
     """
     return [{"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in tool_calls]
+
+
+# graph-engine §6 + observability §5.5.16: a null or malformed subfield is left
+# out. The providers fill the event through this and the observers read it back
+# through it, so a value a custom provider did not check never reaches a backend
+# as a setting, where disable_provider_payload would not hold it back.
+def _sound_prompt_cache(prompt_cache: object) -> dict[str, Any]:
+    if not isinstance(prompt_cache, Mapping):
+        return {}
+    settings = cast("Mapping[str, Any]", prompt_cache)
+    sound: dict[str, Any] = {}
+    automatic = settings.get("automatic")
+    if isinstance(automatic, bool):
+        sound["automatic"] = automatic
+    ttl = settings.get("ttl")
+    if isinstance(ttl, str) and ttl in ("short", "long"):
+        sound["ttl"] = ttl
+    return sound
 
 
 def _token_budget_evaluations(token_budget: Any, usage: Any) -> list[dict[str, Any]]:
@@ -57,6 +76,7 @@ def _token_budget_evaluations(token_budget: Any, usage: Any) -> list[dict[str, A
 
 
 __all__ = [
+    "_sound_prompt_cache",
     "_token_budget_evaluations",
     "serialize_tool_calls",
 ]

@@ -57,6 +57,7 @@ from .adapter import build_graph, error_cause_category, raised_error_category  #
 from .harness import read_trace  # noqa: E402
 from .harness.mock_messages import message_for  # noqa: E402
 from .harness.subgraph_placement import resolve_subgraphs  # noqa: E402
+from .harness.wire import EXACT_EVENT_FIELDS, match_by_named_keys, match_wire_body, matches  # noqa: E402
 
 if TYPE_CHECKING:
     from opentelemetry.sdk.trace import ReadableSpan
@@ -487,12 +488,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
         "proposal 0126 not implemented (not-yet): no schema_not_honored diagnostic and no "
         "structured_output_path, and the harness lacks the directives the fixture uses"
     ),
-    # Proposal 0109 (spec v0.104.0) token-budget failure-path parity.
-    # Proposal 0129 (prompt caching, spec v0.122.0).
-    "163-llm-prompt-cache-settings": (
-        "proposal 0129 not implemented (not-yet): no prompt_cache setting, no cache_breakpoint "
-        "marker, and no cache-settings attributes or event fields"
-    ),
 }
 
 
@@ -543,6 +538,9 @@ _LANGFUSE_HARNESS_FIXTURES: frozenset[str] = frozenset(
         # 162 (proposal 0129): the Generation's cache usage keys beside the LLM
         # span's cache counts, driven by the sibling harness's generic runner.
         "162-langfuse-cache-usage-keys",
+        # 163 (proposal 0129): the cache settings on the typed event, the LLM span
+        # and the Generation, read off one run by the same runner.
+        "163-llm-prompt-cache-settings",
     }
 )
 
@@ -1694,32 +1692,9 @@ async def _run_fixture_028(spec: Mapping[str, Any]) -> None:
         LangfuseObserver,
     )
 
-    # Case-level deferrals for fixture 028. The spec extends the
-    # fixture with new negative-control cases as new reserved keys
-    # land in §3.4; impl-side coverage for those cases lands in the
-    # PR that implements the corresponding key reservation. Stored as
-    # a set since the skip is a ``continue`` (no ``pytest.skip``
-    # reason surface); rationale lives in the per-block comment above
-    # each name.
-    _deferred_cases: set[str] = {
-        # Proposal 0052 (implementation attribution, spec v0.44.0)
-        # extends the reserved-set 24 → 26 names with
-        # ``implementation_name`` / ``implementation_version``.
-        # Coverage lands in PR 3 of the v0.12.0 cycle alongside the
-        # ``openarmature.implementation.*`` invocation-span attribute
-        # emission.
-        "rejects_reserved_oa_name_implementation_name",
-        "rejects_reserved_oa_name_implementation_version",
-        # Proposal 0129 (prompt caching, spec v0.122.0) reserves
-        # ``cache_breakpoints``; the reservation lands with the cache
-        # settings on the observers.
-        "rejects_reserved_oa_name_cache_breakpoints",
-    }
     cases = cast("list[dict[str, Any]]", spec["cases"])
     for case in cases:
         case_name = cast("str", case["name"])
-        if case_name in _deferred_cases:
-            continue
         try:
             # Build a minimal graph from the case's nodes/edges. The
             # fixture's node is a noop update — we never expect it to
@@ -6754,6 +6729,7 @@ def _tools_from_spec(spec: Sequence[Mapping[str, Any]] | None) -> list[Tool] | N
             name=cast("str", entry["name"]),
             description=cast("str", entry["description"]),
             parameters=cast("dict[str, Any]", entry["parameters"]),
+            cache_breakpoint=entry.get("cache_breakpoint"),
         )
         for entry in spec
     ]
@@ -7994,7 +7970,11 @@ def _event_fields_match(event: Any, expected: Mapping[str, Any]) -> bool:
                 f"fixture references field {field_name!r} that does not exist on "
                 f"{type(event).__name__}; check for typos in the fixture YAML"
             )
-        if not _value_matches(getattr(event, field_name), expected_value):
+        actual = getattr(event, field_name)
+        if field_name in EXACT_EVENT_FIELDS:
+            if not matches(match_wire_body, actual, expected_value):
+                return False
+        elif not _value_matches(actual, expected_value):
             return False
     return True
 
@@ -8009,6 +7989,8 @@ def _value_matches(actual: Any, expected: Any) -> bool:
     - A mapping expectation compares against either a Mapping or a record's
       attributes (``usage`` -> Usage instance, ``active_prompt`` ->
       PromptResult), recursing so inner tokens still apply.
+    - A list of mappings (``input_messages``) compares complete and in order,
+      each entry by the keys it names, ``absent_keys`` included.
     - Everything else is plain equality (None matched exactly).
     """
     # <any-string> (conformance-adapter §3.2) matches any NON-EMPTY string; an
@@ -8033,6 +8015,8 @@ def _value_matches(actual: Any, expected: Any) -> bool:
             if not _value_matches(sub_actual, sub_expected):
                 return False
         return True
+    if isinstance(expected, list) and any(isinstance(e, Mapping) for e in cast("list[Any]", expected)):
+        return matches(match_by_named_keys, actual, expected)
     return bool(actual == expected)
 
 
@@ -8266,7 +8250,9 @@ def _assert_llm_spans(spans: Sequence[Any], expected: list[dict[str, Any]]) -> N
             )
         for name, value in cast("dict[str, Any]", entry.get("attributes") or {}).items():
             assert name in attrs, f"llm_spans[{position}]: attribute {name!r} missing"
-            assert attrs[name] == value, f"llm_spans[{position}]: {name}={attrs[name]!r}, expected {value!r}"
+            assert _attr_equal(attrs[name], value), (
+                f"llm_spans[{position}]: {name}={attrs[name]!r}, expected {value!r}"
+            )
         for name in cast("list[str]", entry.get("attributes_absent") or []):
             assert name not in attrs, f"llm_spans[{position}]: {name!r} present with {attrs[name]!r}"
         if "error_category" in entry:

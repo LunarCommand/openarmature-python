@@ -248,7 +248,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         # and ``build_body`` moves it to each attempt's request in turn. Only a
         # non-Message object makes rendering raise, which is no §7 failure for
         # the event path below to report, so it sits outside the try.
-        reported = _event_request(messages, config)
+        reported = _event_request(messages, config, tools)
         # Wall-clock latency measured at the adapter boundary per
         # proposal 0049's LlmCompletionEvent.latency_ms contract /
         # proposal 0058's LlmFailedEvent.latency_ms contract. Window
@@ -327,7 +327,7 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                 # graph-engine §6: a retry rejected before sending reports the
                 # request it was building, with no path since none went out. A
                 # first attempt rejected here leaves the caller's own in place.
-                request = _event_request(attempt_messages, attempt_config)
+                request = _event_request(attempt_messages, attempt_config, tools)
                 if attempt > 0:
                     reported = request
                 body = self._build_request_body(
@@ -741,6 +741,8 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             output_tool_calls=list(response.message.tool_calls or []),
             request_params=request.request_params,
             request_extras=request.request_extras,
+            prompt_cache=request.prompt_cache,
+            cache_breakpoints=request.cache_breakpoints,
             structured_output_path=request.structured_output_path,
             active_prompt=active_prompt,
             active_prompt_group=active_prompt_group,
@@ -824,6 +826,8 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             input_messages=request.input_messages,
             request_params=request.request_params,
             request_extras=request.request_extras,
+            prompt_cache=request.prompt_cache,
+            cache_breakpoints=request.cache_breakpoints,
             structured_output_path=request.structured_output_path,
             active_prompt=active_prompt,
             active_prompt_group=active_prompt_group,
@@ -895,6 +899,8 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
             "input_messages": request.input_messages,
             "request_params": request.request_params,
             "request_extras": request.request_extras,
+            "prompt_cache": request.prompt_cache,
+            "cache_breakpoints": request.cache_breakpoints,
             "structured_output_path": request.structured_output_path,
             "active_prompt": active_prompt,
             "active_prompt_group": active_prompt_group,

@@ -1,15 +1,18 @@
 """The fields an LLM provider puts on its typed events: the observed
-messages, the request parameters and the extras."""
+messages, the request parameters, the extras and the prompt-cache
+settings."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, assert_never
+from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, assert_never, cast
 
-from openarmature.observability.llm_event import serialize_tool_calls
+from openarmature.observability.llm_event import _sound_prompt_cache, serialize_tool_calls
 
 from .messages import (
     AssistantMessage,
+    ImageBlock,
     ImageSourceInline,
     RedactedThinkingBlock,
     SystemMessage,
@@ -19,9 +22,7 @@ from .messages import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
-
-    from .messages import AssistantContentBlock, Message
+    from .messages import AssistantContentBlock, Message, Tool
     from .response import RuntimeConfig
 
 
@@ -157,6 +158,52 @@ def _request_extras_from_config(config: RuntimeConfig | None) -> dict[str, Any]:
     return dict(config.extras)
 
 
+# observability §5.5.16: the order is the one the elements end in, so tools come
+# first and a message's blocks before the message. A marker counts wherever the
+# mapping puts it, one that sends nothing included.
+#
+# An event is described before its call is validated, so a wrongly shaped value is
+# passed over here and left for validation to report. An iterator of tools is one,
+# and reading it would use it up; any other iterable of them is sent, so it is read.
+def cache_breakpoint_locators(messages: Sequence[Message], tools: Sequence[Tool] | None = None) -> list[str]:
+    """List where a request's cache breakpoints sit, in the shape the typed
+    LLM events carry in ``cache_breakpoints``.
+
+    Each marked element gets one entry: ``"tools[i]"`` for a tool,
+    ``"messages[i]"`` for a message and ``"messages[i].content[j]"`` for a
+    content block. Tools come first, then messages in order, with a message's
+    marked blocks before the message itself.
+
+    Args:
+        messages: The messages as sent, the list ``input_messages`` is
+            rendered from, so an index names the same message in both.
+        tools: The tools passed to ``complete()``.
+    """
+    sent_tools = tools if isinstance(tools, Iterable) and not isinstance(tools, Iterator) else ()
+    locators = [
+        f"tools[{idx}]"
+        for idx, tool in enumerate(sent_tools)
+        if getattr(tool, "cache_breakpoint", None) is not None
+    ]
+    for idx, msg in enumerate(messages):
+        content: object = msg.content
+        if isinstance(content, Sequence) and not isinstance(content, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+            locators.extend(
+                f"messages[{idx}].content[{block_idx}]"
+                for block_idx, block in enumerate(cast("Sequence[object]", content))
+                if isinstance(block, TextBlock | ImageBlock) and block.cache_breakpoint is not None
+            )
+        if getattr(msg, "cache_breakpoint", None) is not None:
+            locators.append(f"messages[{idx}]")
+    return locators
+
+
+def _prompt_cache_from_config(config: RuntimeConfig | None) -> dict[str, Any]:
+    """Return the ``prompt_cache`` subfields the caller supplied."""
+    settings: object = getattr(config, "prompt_cache", None)
+    return _sound_prompt_cache({name: getattr(settings, name, None) for name in ("automatic", "ttl")})
+
+
 @dataclass(frozen=True)
 class _EventRequest:
     """The request-side fields of a typed LLM event, describing one request."""
@@ -164,22 +211,30 @@ class _EventRequest:
     input_messages: list[dict[str, Any]]
     request_params: dict[str, Any]
     request_extras: dict[str, Any]
+    prompt_cache: dict[str, Any] = field(default_factory=dict[str, Any])
+    cache_breakpoints: list[str] = field(default_factory=list[str])
     structured_output_path: str | None = None
 
 
-def _event_request(messages: Sequence[Message], config: RuntimeConfig | None) -> _EventRequest:
-    """Describe a request by its messages and config, with no structured-output path."""
+def _event_request(
+    messages: Sequence[Message], config: RuntimeConfig | None, tools: Sequence[Tool] | None = None
+) -> _EventRequest:
+    """Describe a request by its messages, config and tools, with no structured-output path."""
     return _EventRequest(
         input_messages=serialize_messages(messages),
         request_params=_request_params_from_config(config),
         request_extras=_request_extras_from_config(config),
+        prompt_cache=_prompt_cache_from_config(config),
+        cache_breakpoints=cache_breakpoint_locators(messages, tools),
     )
 
 
 __all__ = [
     "_EventRequest",
     "_event_request",
+    "_prompt_cache_from_config",
     "_request_extras_from_config",
     "_request_params_from_config",
+    "cache_breakpoint_locators",
     "serialize_messages",
 ]

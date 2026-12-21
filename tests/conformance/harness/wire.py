@@ -163,6 +163,12 @@ def match_wire_includes(actual: Any, expected: Any, *, bindings: Bindings | None
     )
 
 
+# conformance-adapter §8.4: a tool call's arguments are an exact position wherever
+# the tool call is written.
+def _is_tool_call_arguments(keys: tuple[str, ...]) -> bool:
+    return keys[-3:] == ("tool_calls", "*", "arguments")
+
+
 def match_by_named_keys(actual: Any, expected: Any, *, label: str = "value") -> None:
     """Match a parsed JSON document by the keys ``expected`` names.
 
@@ -170,9 +176,23 @@ def match_by_named_keys(actual: Any, expected: Any, *, label: str = "value") -> 
     ``<key>_absent_keys`` list names keys that must be missing from ``<key>``.
     ``absent_keys`` inside a list entry names keys missing from that entry. A
     list compares complete and in order, and ``"<any-string>"`` matches any
-    non-empty string.
+    non-empty string. A tool call's ``arguments`` compare exactly.
     """
-    _match_named(actual, expected, path="$", keys=(), exact=lambda _keys: False, label=label, bindings={})
+    _match_named(actual, expected, path="$", keys=(), exact=_is_tool_call_arguments, label=label, bindings={})
+
+
+# conformance-adapter §5.5 + §8.4: at these event fields the written mapping is the
+# whole value, so `{}` asserts that the event carries no key.
+EXACT_EVENT_FIELDS = frozenset({"prompt_cache", "request_extras", "request_params"})
+
+
+def matches(matcher: Callable[[Any, Any], None], actual: Any, expected: Any) -> bool:
+    """Whether ``matcher`` accepts ``actual``, for a caller choosing among candidates."""
+    try:
+        matcher(actual, expected)
+    except AssertionError:
+        return False
+    return True
 
 
 def _match_named(

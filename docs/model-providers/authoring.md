@@ -281,7 +281,7 @@ of:
   import uuid
 
   from openarmature.graph.events import LlmCompletionEvent, LlmFailedEvent
-  from openarmature.llm import TextBlock, serialize_messages
+  from openarmature.llm import TextBlock, cache_breakpoint_locators, serialize_messages
   from openarmature.llm.errors import LlmProviderError
   from openarmature.observability.correlation import (
       current_attempt_index,
@@ -304,6 +304,8 @@ of:
       serialized_messages: list[dict] = []  # image-redacted; see below
       request_params = self._project_request_params(config)
       request_extras = self._project_request_extras(config)
+      prompt_cache = self._project_prompt_cache(config)  # {"automatic": ..., "ttl": ...}
+      cache_breakpoints = cache_breakpoint_locators(messages, tools)
 
       try:
           serialized_messages = serialize_messages(messages)
@@ -327,6 +329,8 @@ of:
                   input_messages=serialized_messages,
                   request_params=request_params,
                   request_extras=request_extras,
+                  prompt_cache=prompt_cache,
+                  cache_breakpoints=cache_breakpoints,
                   active_prompt=None,
                   active_prompt_group=None,
                   call_id=call_id,
@@ -366,6 +370,8 @@ of:
               output_tool_calls=list(response.message.tool_calls or []),
               request_params=request_params,
               request_extras=request_extras,
+              prompt_cache=prompt_cache,
+              cache_breakpoints=cache_breakpoints,
               active_prompt=None,
               active_prompt_group=None,
               call_id=call_id,
@@ -385,9 +391,12 @@ of:
     exception still raises out of `complete()`; caller-side error
     handling is unchanged. The typed event is on the observer
     queue.
-  - **The request as sent.** `input_messages`, `request_params` and
-    `request_extras` describe the request the reported outcome came
-    from. Messages your mapping rewrote, such as a schema directive,
+  - **The request as sent.** `input_messages`, `request_params`,
+    `request_extras`, `prompt_cache` and `cache_breakpoints` describe
+    the request the reported outcome came from. Leave a subfield the
+    caller did not set, or set to a malformed value, out of
+    `prompt_cache`. Pass `cache_breakpoint_locators` the same message
+    list you serialize, so its indices match `input_messages`. Messages your mapping rewrote, such as a schema directive,
     appear as sent. The exception is thinking and redacted-thinking
     blocks your mapping drops: they stay in `input_messages`, so
     serialize the messages before you strip them. If your provider

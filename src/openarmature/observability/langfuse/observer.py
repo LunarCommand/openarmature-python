@@ -78,7 +78,7 @@ from openarmature.observability.lineage import (
 from openarmature.observability.lineage import (
     stored_lineage as _stored_lineage,
 )
-from openarmature.observability.llm_event import _token_budget_evaluations
+from openarmature.observability.llm_event import _sound_prompt_cache, _token_budget_evaluations
 
 from .client import (
     ISOLATION_LEAKED,
@@ -177,6 +177,15 @@ def _observation_chain_on_path(
         if obs_bn[i] != aug_bn_chain[i]:
             return False
     return True
+
+
+# §8.4.3: each prompt-cache setting gets a modelParameters key of its own beside
+# the request parameters. Neither is payload.
+def _generation_model_parameters(event: LlmCompletionEvent | LlmFailedEvent) -> dict[str, Any]:
+    parameters: dict[str, Any] = dict(event.request_params or {})
+    for setting, value in _sound_prompt_cache(event.prompt_cache).items():
+        parameters[f"prompt_cache_{setting}"] = value
+    return parameters
 
 
 def _empty_str_frozenset() -> frozenset[str]:
@@ -1949,7 +1958,7 @@ class LangfuseObserver:
             start_time=start_time,
         )
         metadata = self._typed_event_metadata(event, correlation_id)
-        model_parameters: dict[str, Any] = dict(event.request_params or {})
+        model_parameters = _generation_model_parameters(event)
         input_value: Any = None
         output_value: Any = None
         if self._emits_provider_payload():
@@ -2041,7 +2050,7 @@ class LangfuseObserver:
             metadata["error_type"] = event.error_type
         if self._emits_harvested_error_message():
             metadata["error_message"] = self._capped_error_message(event.error_message)
-        model_parameters: dict[str, Any] = dict(event.request_params or {})
+        model_parameters = _generation_model_parameters(event)
         input_value: Any = None
         output_value: Any = None
         end_kwargs: dict[str, Any] = {}
@@ -2488,6 +2497,10 @@ class LangfuseObserver:
         if event.branch_name is not None:
             metadata["branch_name"] = event.branch_name
         metadata["system"] = event.provider
+        # §8.4.3: positions, not payload, so disable_provider_payload does not
+        # gate them.
+        if event.cache_breakpoints:
+            metadata["cache_breakpoints"] = list(event.cache_breakpoints)
         active_prompt = event.active_prompt
         if active_prompt is not None:
             metadata["prompt"] = {

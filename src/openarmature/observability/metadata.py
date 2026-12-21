@@ -133,6 +133,8 @@ _RESERVED_KEY_NAMES: frozenset[str] = frozenset(
         "parallel_branches_branch_count",
         "parallel_branches_error_policy",
         "parallel_branches_parent_node_name",
+        # Proposal 0129 (spec v0.122.0): a Generation's breakpoint locators.
+        "cache_breakpoints",
     }
 )
 
