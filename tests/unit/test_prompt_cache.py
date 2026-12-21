@@ -652,6 +652,7 @@ async def _events_of(call: Awaitable[Any]) -> list[ObserverEvent]:
     try:
         await call
     except ProviderInvalidRequest:
+        # Some calls are meant to be rejected; the failed event is what the test checks.
         pass
     finally:
         _reset_active_dispatch(token)
