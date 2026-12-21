@@ -80,7 +80,6 @@ from ..errors import (
 from ..messages import (
     AssistantMessage,
     CacheBreakpoint,
-    CacheTtl,
     ContentBlock,
     ForceTool,
     ImageBlock,
@@ -107,7 +106,6 @@ from ..response import (
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import (
     _augment_messages_with_schema_directive,
-    _breakpoint_class,
     _canonicalize_dict_keys,
     _parse_and_validate,
     _schema_directive,
@@ -439,10 +437,9 @@ class OpenAIProvider(_ProviderBase[_OpenAIPlan]):
         include_response_format = plan is None or plan.include_response_format
         strict = plan is not None and plan.strict
         prompt_cache = config.prompt_cache if config is not None else None
-        call_ttl = prompt_cache.ttl if prompt_cache is not None else None
         body: dict[str, Any] = {
             "model": self.model,
-            "messages": [_message_to_wire(m, call_ttl=call_ttl) for m in messages],
+            "messages": [_message_to_wire(m) for m in messages],
         }
         if tools:
             body["tools"] = [_tool_to_wire(t) for t in tools]
@@ -780,19 +777,17 @@ def _carries_stop_sequence(stop: Any) -> bool:
     return isinstance(stop, str) or (isinstance(stop, list) and len(cast("list[Any]", stop)) > 0)
 
 
-def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[str, Any]:
-    """Request mapping for one message. ``call_ttl`` is the call's
-    ``prompt_cache.ttl``, the lifetime class of a cache breakpoint with
-    none of its own."""
+def _message_to_wire(msg: Message) -> dict[str, Any]:
+    """Request mapping for one message."""
     # Spec llm-provider §8.1.1.
     if isinstance(msg, SystemMessage):
-        return {"role": "system", "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl)}
+        return {"role": "system", "content": _string_content(msg.content, msg.cache_breakpoint)}
     if isinstance(msg, UserMessage):
         # Dual-shape user content (§8.1.1): string maps directly; a
         # content-block sequence maps to OpenAI's content-array form
         # per §8.1.1.1.
         if isinstance(msg.content, str):
-            return {"role": "user", "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl)}
+            return {"role": "user", "content": _string_content(msg.content, msg.cache_breakpoint)}
         # §3.1.7: signatures are stripped, and an empty text block can only be
         # a signed one, so it carries nothing once stripped and is dropped.
         blocks = [block for block in msg.content if not (isinstance(block, TextBlock) and not block.text)]
@@ -805,7 +800,6 @@ def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[
             "content": _with_breakpoints(
                 [(_block_to_wire(block), block.cache_breakpoint) for block in blocks],
                 msg.cache_breakpoint,
-                call_ttl,
             ),
         }
     if isinstance(msg, AssistantMessage):
@@ -836,7 +830,7 @@ def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[
         content: str | list[dict[str, Any]] | None
         if lands:
             content = _with_breakpoints(
-                [(_text_part(text), marker) for text, marker in texts], msg.cache_breakpoint, call_ttl
+                [(_text_part(text), marker) for text, marker in texts], msg.cache_breakpoint
             )
         else:
             # Tool-call-only assistants emit ``"content": null`` on the
@@ -867,14 +861,14 @@ def _message_to_wire(msg: Message, *, call_ttl: CacheTtl | None = None) -> dict[
     # Discriminated union exhausted: msg must be ToolMessage here.
     return {
         "role": "tool",
-        "content": _string_content(msg.content, msg.cache_breakpoint, call_ttl),
+        "content": _string_content(msg.content, msg.cache_breakpoint),
         "tool_call_id": msg.tool_call_id,
     }
 
 
-# llm-provider §6 *Prompt caching* table: the vendor value of each lifetime class
-# on a breakpoint. The request-level ttl accepts only "30m" (§8.1.1).
-_BREAKPOINT_TTL: dict[str, str] = {"short": "30m", "long": "12h"}
+# llm-provider §6 *Prompt caching* table: the short class's vendor value. The long
+# class has no Chat Completions form, and a breakpoint carries no ttl (§8.1.1).
+_SHORT_TTL = "30m"
 
 
 # §8.1.1 *Prompt caching*: automatic: true and ttl: "long" produce no key, and the
@@ -884,31 +878,23 @@ def _prompt_cache_options(prompt_cache: PromptCache) -> dict[str, str]:
     if prompt_cache.automatic is False:
         options["mode"] = "explicit"
     if prompt_cache.ttl == "short":
-        options["ttl"] = _BREAKPOINT_TTL["short"]
+        options["ttl"] = _SHORT_TTL
     return options
 
 
-# §8.1.1 *Cache breakpoints*: a breakpoint with no lifetime class carries no ttl.
-def _breakpoint(markers: Sequence[CacheBreakpoint], call_ttl: CacheTtl | None) -> dict[str, str]:
-    lifetime = _breakpoint_class(markers, call_ttl)
-    breakpoint: dict[str, str] = {"mode": "explicit"}
-    if lifetime is not None:
-        breakpoint["ttl"] = _BREAKPOINT_TTL[lifetime]
-    return breakpoint
-
-
 # §8.1.1 *Cache breakpoints*: each part carries its own block's marker, and the
-# message's marker lands on the last part, after the strip and the drop.
+# message's marker lands on the last part, after the strip and the drop. Markers
+# landing on one part make one breakpoint, and it carries no ttl, whatever class
+# they or the call give it (§3 *Markers on one element*).
 def _with_breakpoints(
     parts: Sequence[tuple[dict[str, Any], CacheBreakpoint | None]],
     message_marker: CacheBreakpoint | None,
-    call_ttl: CacheTtl | None,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     last = len(parts) - 1
     for idx, (part, marker) in enumerate(parts):
-        markers = [m for m in (marker, message_marker if idx == last else None) if m is not None]
-        out.append({**part, "prompt_cache_breakpoint": _breakpoint(markers, call_ttl)} if markers else part)
+        marked = marker is not None or (idx == last and message_marker is not None)
+        out.append({**part, "prompt_cache_breakpoint": {"mode": "explicit"}} if marked else part)
     return out
 
 
@@ -919,12 +905,10 @@ def _text_part(text: str) -> dict[str, Any]:
 # §8.1.1 *Cache breakpoints*: a marked message whose content is a non-empty string
 # goes out as a one-part array, whatever its role. An unmarked message, or one
 # with empty content, keeps the string form.
-def _string_content(
-    content: str, marker: CacheBreakpoint | None, call_ttl: CacheTtl | None
-) -> str | list[dict[str, Any]]:
+def _string_content(content: str, marker: CacheBreakpoint | None) -> str | list[dict[str, Any]]:
     if marker is None or not content:
         return content
-    return _with_breakpoints([(_text_part(content), None)], marker, call_ttl)
+    return _with_breakpoints([(_text_part(content), None)], marker)
 
 
 # §8.1.5.1 *Marked system messages*: when the caller marked a system message, the

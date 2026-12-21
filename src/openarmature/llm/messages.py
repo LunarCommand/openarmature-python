@@ -59,7 +59,8 @@ class CacheBreakpoint(BaseModel):
             ``None``, the call's ``RuntimeConfig.prompt_cache.ttl`` applies,
             and when that is unset too, the provider's default. ``complete()``
             rejects any other value with ``ProviderInvalidRequest`` before
-            sending.
+            sending. ``OpenAIProvider`` sends no lifetime on a breakpoint, so
+            there its entries take the request's.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
