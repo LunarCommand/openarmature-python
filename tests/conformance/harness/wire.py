@@ -96,8 +96,19 @@ def match_wire_body(
             match_wire_body(a, e, path=f"{path}[{idx}]", bindings=bindings)
         return
 
+    if isinstance(actual, str) and isinstance(expected, str) and _JSON_ENCODED.search(path):
+        if json.loads(actual) != json.loads(expected):
+            raise AssertionError(f"wire mismatch at {path}: actual={actual!r}, expected={expected!r}")
+        return
+
     if actual != expected:
         raise AssertionError(f"wire mismatch at {path}: actual={actual!r}, expected={expected!r}")
+
+
+# conformance-adapter §5.16: a value the mapping defines as a JSON-encoded string
+# compares after decoding. On the llm-provider §8.1 wire that is a tool call's
+# function.arguments.
+_JSON_ENCODED = re.compile(r"\.tool_calls\[\d+\]\.function\.arguments$")
 
 
 def _matches_any_string(actual: Any, expected: Any, path: str) -> bool:
@@ -135,6 +146,7 @@ _EXACT_INCLUDES_PATHS = (
     ("output_config", "format", "schema"),
     ("tools", "*", "function", "parameters"),
     ("tools", "*", "input_schema"),
+    ("tools", "*", "functionDeclarations", "*", "parameters"),
 )
 
 

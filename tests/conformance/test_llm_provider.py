@@ -4,7 +4,8 @@ The fixtures (``spec/llm-provider/conformance/``) describe a provider's
 behavior in terms of wire-format mock responses + expected
 ``Provider.complete()`` / ``Provider.ready()`` outcomes. A fixture's
 ``mapping`` selects the provider: :class:`AnthropicProvider` for
-``anthropic``, :class:`OpenAIProvider` when absent. The harness drives
+``anthropic``, :class:`GeminiProvider` for ``gemini``, :class:`OpenAIProvider`
+when absent. The harness drives
 the real provider via ``httpx.MockTransport`` so the wire-mapping path
 is exercised end-to-end; mocking at the Provider boundary would skip
 what we want to verify.
@@ -20,9 +21,11 @@ Fixture shapes the harness handles:
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import unquote
 
 import httpx
 import pytest
@@ -33,6 +36,7 @@ from openarmature.llm import (
     AnthropicProvider,
     AssistantMessage,
     ForceTool,
+    GeminiProvider,
     LlmProviderError,
     Message,
     OpenAIProvider,
@@ -75,19 +79,10 @@ CONFORMANCE_DIR = (
 # claim to implement passes." Each subsequent PR drops its own rows as it
 # lands the underlying support.
 _DEFERRED_FIXTURES: dict[str, str] = {
-    # Proposal 0038 (Google Gemini wire-format mapping) shipped in spec
-    # v0.32.0 but python marks it not-yet — the Gemini provider isn't
-    # implemented in this release.
-    "044-gemini-basic-message-round-trip": "Gemini provider not implemented (0038 not-yet)",
-    "045-gemini-function-call-flow": "Gemini provider not implemented (0038 not-yet)",
-    "046-gemini-image-content-blocks": "Gemini provider not implemented (0038 not-yet)",
-    "047-gemini-tool-choice-modes": "Gemini provider not implemented (0038 not-yet)",
-    "048-gemini-runtime-config-mapping": "Gemini provider not implemented (0038 not-yet)",
-    "049-gemini-error-mapping": "Gemini provider not implemented (0038 not-yet)",
-    "050-gemini-structured-output-native": "Gemini provider not implemented (0038 not-yet)",
-    "051-gemini-structured-output-fallback": "Gemini provider not implemented (0038 not-yet)",
-    "052-gemini-thought-signature-round-trip": "Gemini provider not implemented (0038 not-yet)",
-    "053-cross-provider-signature-strip": "Gemini provider not implemented (0038 not-yet)",
+    # Proposal 0038 (Google Gemini wire-format mapping): the atomic mapping is
+    # implemented, and its structured output (§8.3.5) is not yet.
+    "050-gemini-structured-output-native": "Gemini structured output (0038 partial)",
+    "051-gemini-structured-output-fallback": "Gemini structured output (0038 partial)",
     # ----- v0.12.0 cycle spec-pin bump (v0.38.0 -> v0.45.0) -------------
     # Proposal 0047 (implicit prefix-cache wire-byte stability, v0.39.0)
     # — wire-byte hashing across providers. Queued for v0.13.0 LLM
@@ -147,9 +142,6 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "077-managed-declared-stream-collision": (
         "Proposal 0108 stream collision; streaming not implemented (0062)"
     ),
-    "080-managed-gemini-stop-merge": (
-        "Proposal 0108 stop merge; Gemini provider not implemented (0038 not-yet)"
-    ),
     # ----- v0.18.0 spec-pin bump (v0.119.1 -> v0.121.0) -----------------
     # Proposal 0128 (spec v0.121.0): Anthropic and Gemini streaming, plus the
     # empty-content and strip rules that came with it.
@@ -157,39 +149,17 @@ _DEFERRED_FIXTURES: dict[str, str] = {
     "085-anthropic-stream-tool-input": "streaming not implemented (0062)",
     "087-anthropic-stream-unmodeled-events": ("streaming not implemented (0062)"),
     "088-anthropic-stream-error-event": ("streaming not implemented (0062)"),
-    "089-gemini-stream-error-chunk": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "090-gemini-stream-text-usage": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "091-gemini-stream-function-call": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "092-gemini-stream-thought-and-signed-parts": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "093-gemini-stream-safety-finish": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "094-gemini-blocked-prompt-atomic": "Gemini provider not implemented (0038 not-yet)",
-    "095-gemini-blocked-prompt-stream": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "097-gemini-unmodeled-part": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
+    "089-gemini-stream-error-chunk": "streaming not implemented (0062)",
+    "090-gemini-stream-text-usage": "streaming not implemented (0062)",
+    "091-gemini-stream-function-call": "streaming not implemented (0062)",
+    "093-gemini-stream-safety-finish": "streaming not implemented (0062)",
+    "095-gemini-blocked-prompt-stream": "streaming not implemented (0062)",
     "098-anthropic-stream-truncated": "streaming not implemented (0062)",
-    "099-gemini-stream-truncated": (
-        "Gemini provider not implemented (0038 not-yet); streaming not implemented (0062)"
-    ),
-    "100-gemini-empty-response-atomic": "Gemini provider not implemented (0038 not-yet)",
-    "101-gemini-empty-structured-output-no-reask": "Gemini provider not implemented (0038 not-yet)",
+    "099-gemini-stream-truncated": "streaming not implemented (0062)",
+    "101-gemini-empty-structured-output-no-reask": "Gemini structured output (0038 partial)",
     "103-anthropic-refusal-streamed": "streaming not implemented (0062)",
-    "104-gemini-signed-blocks-request": "Gemini provider not implemented (0038 not-yet)",
     "105-openai-stream-empty-delta-no-event": "streaming not implemented (0062)",
     # ----- v0.19.0 spec-pin bump (v0.121.0 -> v0.122.0) -----------------
-    "115-gemini-prompt-cache-sends-nothing": "Gemini provider not implemented (0038 not-yet)",
 }
 
 # Per-case deferrals within an otherwise-activated fixture, keyed by
@@ -220,6 +190,20 @@ _DEFERRED_CASES: dict[tuple[str, str], str] = {
     ),
     ("083-openai-refusal-finish-reason", "streamed_null_refusal_leaves_content_and_stop"): (
         "streamed refusal; streaming not implemented (0062)"
+    ),
+    # Proposal 0128's streamed Gemini cases: the atomic ones run.
+    ("092-gemini-stream-thought-and-signed-parts", "streamed_thought_text_and_signed_parts"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    (
+        "092-gemini-stream-thought-and-signed-parts",
+        "streamed_signed_thought_piece_gives_two_thinking_blocks",
+    ): ("streamed call; streaming not implemented (0062)"),
+    ("092-gemini-stream-thought-and-signed-parts", "empty_unsigned_part_after_function_call_left_out"): (
+        "streamed call; streaming not implemented (0062)"
+    ),
+    ("097-gemini-unmodeled-part", "streamed_unmodeled_part_between_text_parts"): (
+        "streamed call; streaming not implemented (0062)"
     ),
     # Proposal 0129's cache usage: the streamed merge needs streaming.
     ("111-anthropic-cache-usage", "streamed_usage_from_message_start"): (
@@ -314,7 +298,7 @@ def _build_handler(
     return httpx.MockTransport(handler), captured, served
 
 
-_Provider = OpenAIProvider | AnthropicProvider
+_Provider = OpenAIProvider | AnthropicProvider | GeminiProvider
 
 
 def _build_provider(
@@ -364,6 +348,14 @@ def _build_provider(
             structured_output="tool_coercion" if coerce else "native",
         )
         return provider, captured, served
+    if mapping == "gemini":
+        provider = GeminiProvider(
+            model=model,
+            api_key=SecretStr("test-key"),
+            base_url="http://mock-llm.test",
+            transport=transport,
+        )
+        return provider, captured, served
     if mapping is not None:
         raise AssertionError(f"fixture names a mapping this harness does not build: {mapping!r}")
     # ``capabilities.supports_native_response_format: false`` switches
@@ -409,6 +401,7 @@ def _build_message(raw: Mapping[str, Any]) -> Message:
                     id=cast("str", tc["id"]),
                     name=cast("str", tc["name"]),
                     arguments=tc.get("arguments"),
+                    signature=tc.get("signature"),
                 )
                 for tc in cast("list[Mapping[str, Any]]", tool_calls_raw)
             ]
@@ -498,6 +491,29 @@ async def _maybe_with_retry(
                 raise
 
 
+# conformance-adapter §5.16: for `mapping: gemini` an expected body's `model` is
+# compared with the request URL's `{model}` segment, as llm-provider §8.3.1
+# puts the model in the path and not the body.
+_GEMINI_MODEL_SEGMENT = re.compile(r"/models/([^/:]+):generateContent$")
+
+
+# The path as sent, percent-encoding kept, to compare with a provider's
+# `_request_path`, which encodes the model.
+def _sent_path(request: httpx.Request) -> str:
+    return request.url.raw_path.split(b"?", 1)[0].decode("ascii")
+
+
+def _sent_body(request: httpx.Request, *, model_in_path: bool) -> dict[str, Any]:
+    body = request_body(request)
+    if not model_in_path:
+        return body
+    assert "model" not in body, "a Gemini request carries the model in its path, not its body"
+    path = _sent_path(request)
+    match = _GEMINI_MODEL_SEGMENT.search(path)
+    assert match is not None, f"no model segment in the request path {path!r}"
+    return {**body, "model": unquote(match.group(1))}
+
+
 def _assert_wire_expectations(
     *,
     call_spec: Mapping[str, Any],
@@ -505,6 +521,7 @@ def _assert_wire_expectations(
     wire_count_before: int,
     path: str,
     bindings: Bindings,
+    model_in_path: bool = False,
 ) -> None:
     """Check the wire-request assertions against the completion requests
     this call sent to ``path``."""
@@ -522,7 +539,11 @@ def _assert_wire_expectations(
     if exact is not None and at is not None:
         raise FixtureSchemaInvalid("expected_wire_request and expected_wire_request_at at one position")
     at_paths = {key: parse_wire_path(key) for key in at} if at is not None else {}
-    bodies = [request_body(r) for r in captured[wire_count_before:] if r.url.path == path]
+    bodies = [
+        _sent_body(r, model_in_path=model_in_path)
+        for r in captured[wire_count_before:]
+        if _sent_path(r) == path
+    ]
     if count is not None:
         implied = None
         if includes is not None or at is not None:
@@ -574,7 +595,7 @@ def _last_completion_request(
     targeted at the operation under test.
     """
     for req in reversed(captured[since:]):
-        if req.url.path == path:
+        if _sent_path(req) == path:
             return req
     return None
 
@@ -601,6 +622,7 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
             # The OpenAI fixtures write a tool-call-only reply's content as
             # null; the message holds "".
             actual_content = None
+        expected_content = _without_absent_keys(expected_content, actual_content, "content block")
         assert actual_content == expected_content, (
             f"content mismatch: actual={actual_content!r}, expected={expected_content!r}"
         )
@@ -613,8 +635,11 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
         else:
             assert actual.message.tool_calls is not None, "expected tool_calls but got none"
             actual_tcs = [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments} for tc in actual.message.tool_calls
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                | ({"signature": tc.signature} if tc.signature is not None else {})
+                for tc in actual.message.tool_calls
             ]
+            expected_tool_calls = _without_absent_keys(expected_tool_calls, actual_tcs, "tool call")
             assert actual_tcs == expected_tool_calls, (
                 f"tool_calls mismatch: actual={actual_tcs}, expected={expected_tool_calls}"
             )
@@ -687,6 +712,26 @@ def _assert_response_matches(actual: Response, expected: Mapping[str, Any], serv
         assert actual_parsed == expected_parsed, (
             f"parsed mismatch: actual={actual_parsed!r}, expected={expected_parsed!r}"
         )
+
+
+# conformance-adapter §8.4: an entry's `absent_keys` names keys the actual entry
+# at that position must lack. Returns the expected entries without the key, for
+# the equality check that follows.
+def _without_absent_keys(expected: Any, actual: Any, label: str) -> Any:
+    if not isinstance(expected, list):
+        return expected
+    actual_entries = cast("list[Any]", actual) if isinstance(actual, list) else []
+    out: list[Any] = []
+    for idx, entry in enumerate(cast("list[Any]", expected)):
+        if isinstance(entry, Mapping) and "absent_keys" in entry:
+            mapping = cast("Mapping[str, Any]", entry)
+            absent = cast("list[str]", mapping["absent_keys"])
+            if idx < len(actual_entries) and isinstance(actual_entries[idx], Mapping):
+                present = [key for key in absent if key in actual_entries[idx]]
+                assert not present, f"{label} {idx} carries {present}, which absent_keys excludes"
+            entry = {key: value for key, value in mapping.items() if key != "absent_keys"}
+        out.append(entry)
+    return out
 
 
 def _assert_raises_matches(
@@ -780,7 +825,7 @@ async def _run_one_case(spec: Mapping[str, Any], *, mapping: str | None) -> None
         await provider.aclose()
     identical = cast("Mapping[str, Any] | None", spec.get("expected_wire_bytes_identical"))
     if identical is not None:
-        _assert_wire_bytes_identical(identical, sent_per_call, provider._completions_path)  # pyright: ignore[reportPrivateUsage]
+        _assert_wire_bytes_identical(identical, sent_per_call, provider._request_path)  # pyright: ignore[reportPrivateUsage]
 
 
 # llm-provider §8 wire-byte stability: the named calls' completion requests
@@ -792,7 +837,7 @@ def _assert_wire_bytes_identical(
     assert len(indexes) >= 2, "expected_wire_bytes_identical names fewer than two calls"
     bodies: list[bytes] = []
     for index in indexes:
-        sent = [r for r in sent_per_call[index] if r.url.path == path]
+        sent = [r for r in sent_per_call[index] if _sent_path(r) == path]
         assert len(sent) == 1, f"call {index} sent {len(sent)} completion request(s); expected one"
         bodies.append(sent[0].content)
     for index, body in zip(indexes[1:], bodies[1:], strict=True):
@@ -874,7 +919,7 @@ async def _run_one_call(
         # construction in the raises path so a pydantic ValidationError
         # surfaces as ProviderInvalidRequest.
         wire_count_before = len(captured)
-        path = provider._completions_path  # pyright: ignore[reportPrivateUsage]
+        path = provider._request_path  # pyright: ignore[reportPrivateUsage]
         if "raises" in expected:
             with pytest.raises(LlmProviderError) as excinfo:
                 try:
@@ -935,6 +980,7 @@ async def _run_one_call(
             wire_count_before=wire_count_before,
             path=path,
             bindings=bindings,
+            model_in_path=isinstance(provider, GeminiProvider),
         )
         return
 
