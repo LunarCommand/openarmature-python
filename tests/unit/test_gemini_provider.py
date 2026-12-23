@@ -114,10 +114,24 @@ def test_a_base_url_carrying_an_api_version_is_rejected(base_url: str) -> None:
 
 
 @pytest.mark.parametrize("base_url", ["https://gw.example/gemini", "https://gw.example/v1-proxy"])
-async def test_a_gateway_path_without_a_version_is_accepted(base_url: str) -> None:
-    provider = GeminiProvider(model="m", base_url=base_url)
+async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
+    # The full URL, not just the path, so a request built from the host root
+    # instead of joined onto base_url drops the gateway prefix and fails here.
+    urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        urls.append(str(request.url))
+        return httpx.Response(200, json={"name": "models/m"} if request.method == "GET" else _reply())
+
+    provider = GeminiProvider(model="m", base_url=base_url, transport=httpx.MockTransport(handler))
     assert provider.base_url == base_url
-    await provider.aclose()
+    await provider.ready()
+    await _complete(provider, [UserMessage(content="hi")])
+    assert urls == [
+        f"{base_url}/v1beta/models/m",
+        f"{base_url}/v1beta/models/m:countTokens",
+        f"{base_url}/v1beta/models/m:generateContent",
+    ]
 
 
 @pytest.mark.parametrize("model", ["", "models/gemini-test", "tunedModels/x"])

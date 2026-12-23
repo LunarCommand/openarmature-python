@@ -75,7 +75,7 @@ from .openai import _extract_rejected_block_type
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 _API_PREFIX = "/v1beta"
 
-# The prompt ready() counts the tokens of, which bills nothing.
+# The one-word prompt whose tokens ready() counts. countTokens is not billed.
 _COUNT_TOKENS_PROBE = {"contents": [{"role": "user", "parts": [{"text": "ping"}]}]}
 
 # §8.3.1 *RuntimeConfig field mapping*: each declared sampling field and its
