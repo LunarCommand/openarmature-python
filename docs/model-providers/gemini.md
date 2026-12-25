@@ -51,14 +51,17 @@ traceback's local variables can reach, so an error tracker that records
 locals may still capture the key. A key with surrounding whitespace, a
 control character or a non-ASCII character raises `ValueError` when the
 provider is created, with a message that leaves the key out. `base_url`
-defaults to `https://generativelanguage.googleapis.com`; pass the host
-root of a gateway to route through one, without a `/v1beta` suffix.
+defaults to `https://generativelanguage.googleapis.com`; pass a
+gateway's root to route through one, without an API version such as
+`/v1beta` at the end. A version segment earlier in the gateway's own
+route is fine.
 
 ## What differs from `OpenAIProvider`
 
-**A reply's content is a list of blocks** whenever it has text, even a
-plain text reply, because a Gemini reply may hold thought summaries and
-signed parts beside its text. Read the text by walking the blocks:
+**A reply's content is a list of blocks** whenever it holds text, a
+thought summary or a signed part, even a plain text reply, because a
+Gemini reply may hold thought summaries and signed parts beside its
+text. Read the text by walking the blocks:
 
 ```python
 from openarmature.llm import Response, TextBlock
@@ -71,9 +74,12 @@ def reply_text(response: Response) -> str:
     return "".join(block.text for block in content if isinstance(block, TextBlock))
 ```
 
-A reply with no text has `""` as its content instead. The common case is
-a reply that only calls tools, whose calls are in `message.tool_calls`.
-The others have nothing to show: a reply cut off at `max_tokens`
+A reply with none of those has `""` as its content instead. The common
+case is a reply that only calls tools, whose calls are in
+`message.tool_calls`. With thought summaries turned on, that same reply
+comes back as a list of its `ThinkingBlock`s beside the tool calls, and
+those blocks go back unchanged in the next request. The others have
+nothing to show: a reply cut off at `max_tokens`
 (`finish_reason="length"`), one Gemini filtered (`"content_filter"`), or
 a prompt Gemini blocked outright, which also reports `"content_filter"`
 and keeps the block reason in `Response.raw["promptFeedback"]`. Don't
@@ -121,9 +127,14 @@ The `detail` hint has no Gemini form and is dropped.
 
 Gemini fetches a `fileData` URI itself, under the key's Google project.
 That includes files uploaded to the project through Gemini's Files API,
-so validate image URLs that come from your users, for example against an
-allowlist of hosts. A file the key cannot read raises
-`ProviderUnsupportedContentBlock`. A URL Gemini cannot fetch comes back
+so don't pass an image URL from your users straight through. An
+allowlist of hosts covers external URLs only: a Files API URI is on
+Gemini's own host and can name any file in the project, so look those up
+from your own record of each user's uploads rather than accepting them
+from a client. A file the key cannot read raises
+`ProviderUnsupportedContentBlock`, and so does a `data:` URL, which
+Gemini refuses in a `fileData` part; send image bytes you hold as an
+inline source instead. A URL Gemini cannot fetch comes back
 as a 404, which raises `ProviderInvalidModel` even though the model is
 fine.
 
@@ -196,8 +207,9 @@ cache, which you create and then reference, is not supported. See
 ## `ready()`
 
 `ready()` fetches the bound model's record
-(`GET /v1beta/models/{model}`), then counts the tokens of a one-word
-prompt (`POST /v1beta/models/{model}:countTokens`). Together they check
+(`GET /v1beta/models/{model}`), then, when the record lists
+`countTokens`, counts the tokens of a one-word prompt
+(`POST /v1beta/models/{model}:countTokens`). Together they check
 the key and that the model can serve `generateContent`, without billing
 any tokens. A missing model, one whose record lacks `generateContent`
 (an embedding model, say), and one Google has retired all raise
@@ -210,9 +222,11 @@ HTTP code and then by Gemini's `error.status` string. One is worth
 knowing: **Gemini answers a rejected API key with HTTP 400
 `INVALID_ARGUMENT`**, so a wrong key raises `ProviderInvalidRequest`,
 not `ProviderAuthentication`. A key without access to a model raises
-`ProviderAuthentication`. Each error's message ends with Gemini's
-`error.status` in parentheses, such as `(FAILED_PRECONDITION)`, which
-tells apart errors that share a category. A `429` carries its retry delay on
+`ProviderAuthentication`. When Gemini's error body carries an
+`error.status`, the message ends with it in parentheses, such as
+`(FAILED_PRECONDITION)`, which tells apart errors that share a
+category. An API key Gemini names in an error message is replaced with
+`[redacted]`. A `429` carries its retry delay on
 `ProviderRateLimit.retry_after`, read from a `Retry-After` header or
 from the delay Gemini puts in the error's details.
 

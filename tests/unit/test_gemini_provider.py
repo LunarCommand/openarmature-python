@@ -45,6 +45,11 @@ from openarmature.llm.retry import LlmRetryConfig
 _KEY = "gm-test-key-0000"
 _SECRET = SecretStr(_KEY)
 _PATH = "/v1beta/models/gemini-test:generateContent"
+# The live API's message for an inline part type it does not take.
+_OCTET_STREAM_REJECTED = (
+    "Unsupported mime type: application/octet-stream in contents.inline_data. Only image/*, "
+    "text/*, video/*, audio/*, and document MIME types are supported."
+)
 
 
 def _reply(*parts: dict[str, Any], finish: str | None = "STOP", **overrides: Any) -> dict[str, Any]:
@@ -113,7 +118,16 @@ def test_a_base_url_carrying_an_api_version_is_rejected(base_url: str) -> None:
         GeminiProvider(model="m", base_url=base_url)
 
 
-@pytest.mark.parametrize("base_url", ["https://gw.example/gemini", "https://gw.example/v1-proxy"])
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://gw.example/gemini",
+        "https://gw.example/v1-proxy",
+        # A version segment inside a gateway's own route is the gateway's.
+        "https://gateway.ai.cloudflare.com/v1/moonbase/gw/google-ai-studio",
+        "https://gw.example/api/v1/gemini",
+    ],
+)
 async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
     # The full URL, not just the path, so a request built from the host root
     # instead of joined onto base_url drops the gateway prefix and fails here.
@@ -132,6 +146,13 @@ async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
         f"{base_url}/v1beta/models/m:countTokens",
         f"{base_url}/v1beta/models/m:generateContent",
     ]
+
+
+def test_a_rejected_base_url_is_echoed_without_its_credentials() -> None:
+    with pytest.raises(ValueError, match="API version") as info:
+        GeminiProvider(model="m", base_url="https://moonbase:hunter2@gw.example/v1beta")
+    assert "hunter2" not in str(info.value)
+    assert "https://gw.example/v1beta" in str(info.value)
 
 
 @pytest.mark.parametrize("model", ["", "models/gemini-test", "tunedModels/x"])
@@ -321,6 +342,17 @@ async def test_ready_rejects_a_retired_model_that_refuses_count_tokens() -> None
         await provider.aclose()
 
 
+async def test_ready_skips_the_count_when_the_record_does_not_list_it() -> None:
+    requests: list[httpx.Request] = []
+    record = {"name": "models/gemini-test", "supportedGenerationMethods": ["generateContent"]}
+    provider = _provider(requests, body=record)
+    try:
+        await provider.ready()
+    finally:
+        await provider.aclose()
+    assert [(r.method, r.url.path) for r in requests] == [("GET", "/v1beta/models/gemini-test")]
+
+
 async def test_ready_accepts_a_record_without_supported_methods() -> None:
     provider = _ready_provider({"name": "models/gemini-test"})
     try:
@@ -344,6 +376,11 @@ async def test_ready_accepts_a_record_without_supported_methods() -> None:
             403,
             {"error": {"code": 403, "message": "denied", "status": "PERMISSION_DENIED"}},
             ProviderAuthentication,
+        ),
+        (
+            429,
+            {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}},
+            ProviderRateLimit,
         ),
         (200, ["not", "an", "object"], ProviderInvalidResponse),
         (200, {}, ProviderInvalidResponse),
@@ -509,6 +546,17 @@ async def test_a_message_of_only_redacted_thinking_is_rejected_before_sending() 
         (
             ImageBlock(source=ImageSourceURL(url="https://example.com/crater")),
             {"fileUri": "https://example.com/crater"},
+        ),
+        # A data: URL names its type in its header, and goes to the wire unchanged.
+        (
+            ImageBlock(
+                source=ImageSourceURL(url="data:image/png;base64,iVBORw0KGgo="), media_type="image/jpeg"
+            ),
+            {"fileUri": "data:image/png;base64,iVBORw0KGgo=", "mimeType": "image/png"},
+        ),
+        (
+            ImageBlock(source=ImageSourceURL(url="data:,crater")),
+            {"fileUri": "data:,crater"},
         ),
     ],
 )
@@ -725,18 +773,22 @@ async def test_the_response_id_and_model_come_from_the_reply() -> None:
         (418, {"message": "gone", "status": "NOT_FOUND"}, ProviderInvalidModel),
         # Neither listed.
         (409, {"message": "aborted", "status": "ABORTED"}, ProviderUnavailable),
-        # A request with no media part has no part to reject, whatever the message.
+        # A request with no media part has no part to reject, so a rejection's
+        # wording maps by its code. Both rows fail if the media check is dropped.
         (
             400,
             {
-                "message": "Function calling with a response mime type: 'application/json' is unsupported",
+                "message": _OCTET_STREAM_REJECTED,
                 "status": "INVALID_ARGUMENT",
             },
             ProviderInvalidRequest,
         ),
         (
             403,
-            {"message": "Image input is not supported", "status": "PERMISSION_DENIED"},
+            {
+                "message": "You do not have permission to access the File abc123 or it may not exist.",
+                "status": "PERMISSION_DENIED",
+            },
             ProviderAuthentication,
         ),
     ],
@@ -750,9 +802,23 @@ async def test_an_error_row(status: int, error: dict[str, Any], category: type[E
 @pytest.mark.parametrize(
     ("status", "error", "category"),
     [
+        # The live API's wording for each rejection. The first names other types
+        # too, and the block is still the image.
         (
             400,
-            {"message": "Unsupported MIME type: image/tiff", "status": "INVALID_ARGUMENT"},
+            {
+                "message": _OCTET_STREAM_REJECTED,
+                "status": "INVALID_ARGUMENT",
+            },
+            ProviderUnsupportedContentBlock,
+        ),
+        (
+            400,
+            {
+                "message": "Unsupported file URI type: ftp://example.com/far-side.png. File URI must be a "
+                "File API, Youtube, or HTTPS URI.",
+                "status": "INVALID_ARGUMENT",
+            },
             ProviderUnsupportedContentBlock,
         ),
         (
@@ -762,6 +828,31 @@ async def test_an_error_row(status: int, error: dict[str, Any], category: type[E
                 "status": "PERMISSION_DENIED",
             },
             ProviderUnsupportedContentBlock,
+        ),
+        # Messages that mention an image, a file or media without rejecting a part.
+        (
+            400,
+            {
+                "message": "Function calling is not supported for models/gemini-2.5-flash-image",
+                "status": "INVALID_ARGUMENT",
+            },
+            ProviderInvalidRequest,
+        ),
+        (
+            400,
+            {
+                "message": "Model does not support the requested response modalities: image",
+                "status": "INVALID_ARGUMENT",
+            },
+            ProviderInvalidRequest,
+        ),
+        (
+            403,
+            {
+                "message": "Your profile does not have permission to access this API",
+                "status": "PERMISSION_DENIED",
+            },
+            ProviderAuthentication,
         ),
         (403, {"message": "denied", "status": "PERMISSION_DENIED"}, ProviderAuthentication),
         (400, {"message": "precondition", "status": "FAILED_PRECONDITION"}, ProviderInvalidRequest),
@@ -785,6 +876,27 @@ async def test_the_error_status_is_in_the_message() -> None:
     with pytest.raises(ProviderInvalidRequest) as info:
         await _complete(_provider([], status=400, body=body), [UserMessage(content="hi")])
     assert str(info.value) == "User location is not supported (FAILED_PRECONDITION)"
+
+
+# A Google-shaped key built at runtime, so no key-shaped literal sits in the source.
+_GOOGLE_KEY = "AIza" + "0" * 35
+
+
+@pytest.mark.parametrize(
+    ("message", "shown"),
+    [
+        (
+            f"Permission denied: Consumer 'api_key:{_KEY}' has been suspended.",
+            "Permission denied: Consumer 'api_key:[redacted]' has been suspended.",
+        ),
+        (f"API key {_GOOGLE_KEY} has been suspended.", "API key [redacted] has been suspended."),
+    ],
+)
+async def test_a_key_in_an_error_message_is_redacted(message: str, shown: str) -> None:
+    body = {"error": {"code": 403, "message": message, "status": "PERMISSION_DENIED"}}
+    with pytest.raises(ProviderAuthentication) as info:
+        await _complete(_provider([], status=403, body=body), [UserMessage(content="hi")])
+    assert str(info.value) == f"{shown} (PERMISSION_DENIED)"
 
 
 async def test_an_error_without_a_json_body_maps_by_its_code() -> None:
@@ -899,7 +1011,13 @@ async def test_another_providers_mapping_drops_a_tool_call_signature() -> None:
         (
             None,
             RuntimeConfig(top_p=0.5, extras={"topP": 0.9}),
-            "sets the declared field 'top_p' and the extras key 'topP', which collide",
+            "the per-attempt override's extras key 'topP' collides with the declared field 'top_p'",
+        ),
+        # The base set the field, so the hint must not say the override did.
+        (
+            RuntimeConfig(top_p=0.5),
+            RuntimeConfig(extras={"topP": 0.9}),
+            "the per-attempt override's extras key 'topP' collides with the declared field 'top_p'",
         ),
     ],
 )

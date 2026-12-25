@@ -124,9 +124,8 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
     def _request_path(self) -> str:
         return self._completions_path.replace("{model}", quote(self.model, safe=""))
 
-    # The RuntimeConfig field a managed wire key realizes, for the per-attempt
-    # collision hint. A mapping whose wire names differ from the field names
-    # overrides it.
+    # The RuntimeConfig field a managed wire key realizes, named in the
+    # per-attempt collision hint. The default names the key itself.
     def _declared_field_for(self, wire_key: str) -> str:
         return wire_key
 
@@ -333,15 +332,10 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                             f"while the override declares {declares}; set it in the channel "
                             "the base used"
                         )
-                    if field == key:
-                        return (
-                            f"the per-attempt override sets {key!r} as a declared field and as "
-                            "an extras key; remove one"
-                        )
-                    return (
-                        f"the per-attempt override sets the declared field {field!r} and the "
-                        f"extras key {key!r}, which collide; remove one"
-                    )
+                    # The key came from the override's extras. The field may be
+                    # the base's or the override's, so the hint does not say which.
+                    target = "the declared field" if field == key else f"the declared field {field!r}"
+                    return f"the per-attempt override's extras key {key!r} collides with {target}; remove one"
 
                 nonlocal reported, stop_sent
                 # graph-engine §6: a retry rejected before sending reports the

@@ -32,10 +32,12 @@ from openarmature.llm import (
     GeminiProvider,
     ImageBlock,
     ImageSourceInline,
+    ImageSourceURL,
     Message,
     PromptCache,
     ProviderInvalidModel,
     ProviderInvalidRequest,
+    ProviderUnsupportedContentBlock,
     Response,
     RuntimeConfig,
     SystemMessage,
@@ -220,6 +222,27 @@ async def test_an_inline_image_reaches_the_model() -> None:
         [UserMessage(content=[TextBlock(text="What single color fills this image? One word."), image])]
     )
     assert "red" in _text(response).lower()
+
+
+@pytest.mark.parametrize(
+    "image",
+    [
+        # Gemini takes no data: URL in a fileData part.
+        ImageBlock(source=ImageSourceURL(url=f"data:image/png;base64,{_solid_png((0, 0, 220))}")),
+        # Nor an inline part whose type is not one it reads.
+        ImageBlock(
+            source=ImageSourceInline(base64_data=_solid_png((0, 0, 220))),
+            media_type="application/octet-stream",
+        ),
+    ],
+    ids=["data-url", "octet-stream"],
+)
+async def test_a_refused_image_is_an_unsupported_content_block(image: ImageBlock) -> None:
+    # The content-part check matches Gemini's own wording for a refused part, so
+    # this fails if that wording drifts from what the check looks for.
+    with pytest.raises(ProviderUnsupportedContentBlock) as info:
+        await _complete([UserMessage(content=[TextBlock(text="What color is this?"), image])])
+    assert info.value.block_type == "image"
 
 
 async def test_prompt_cache_settings_and_markers_send_nothing() -> None:

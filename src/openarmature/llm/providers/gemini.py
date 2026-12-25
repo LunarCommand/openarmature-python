@@ -15,8 +15,9 @@ Gemini attaches thought signatures to the parts of a reply. Each one stays on
 the block or tool call it arrived with, so passing the reply back as history
 returns every signature in place, as Gemini requires.
 
-A response's ``message.content`` is a list of blocks, or ``""`` when a reply
-that was cut short, filtered or blocked has nothing left. Sampling settings go
+A response's ``message.content`` is a list of blocks, or ``""`` when the reply
+has no text, thought summary or signed part, as for a reply that only calls
+tools or one cut short with nothing left. Sampling settings go
 under ``generationConfig``, and so do ``RuntimeConfig.extras``. Gemini caches
 on its own, so ``prompt_cache`` and cache breakpoints send nothing.
 
@@ -70,7 +71,6 @@ from ..messages import (
 from ..response import FinishReason, Response, RuntimeConfig, Usage, empty_content_problem
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import _canonicalize_dict_keys, parse_retry_after
-from .openai import _extract_rejected_block_type
 
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 _API_PREFIX = "/v1beta"
@@ -164,8 +164,19 @@ _IMAGE_TYPES: dict[str, str] = {
     ".tiff": "image/tiff",
 }
 
-# An API version segment in a base_url, which the provider adds itself.
-_VERSION_SEGMENT = re.compile(r"/v1(?:alpha|beta)?(?:/|$)")
+# An API version at the end of a base_url, which the provider adds itself. A
+# version segment earlier in the path belongs to a gateway's own routing.
+_VERSION_SEGMENT = re.compile(r"/v1(?:alpha|beta)?(?:/models)?$")
+
+# A Google API key, or the key a consumer is named by ("Consumer 'api_key:...'"),
+# either of which an error message can echo.
+_API_KEY_TEXT = re.compile(r"(?<=api_key:)[^\s'\"]+|AIza[0-9A-Za-z_-]{35}")
+
+# §8.3.3: the detection rule for a rejected content part is implementation-
+# defined. These are Gemini's messages for one: a part's MIME type it does not
+# take, a fileUri scheme it does not take (data: and ftp: among them), and a
+# fileUri the key cannot read.
+_CONTENT_REJECTIONS = ("unsupported mime type", "unsupported file uri type", "permission to access the file")
 
 # A google.rpc.RetryInfo delay, such as "13s" or "0.5s".
 _RETRY_DELAY = re.compile(r"(\d+(?:\.\d+)?)s")
@@ -201,7 +212,8 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
             request path.
         api_key: The Gemini API key, sent in the ``x-goog-api-key`` header.
             ``None`` sends no key, for a gateway that adds its own.
-        base_url: The API host root, without ``/v1beta``. Defaults to
+        base_url: The API host root, or a gateway's root, without an API
+            version such as ``/v1beta`` at the end. Defaults to
             ``https://generativelanguage.googleapis.com``.
         transport: An httpx transport to use instead of the network, for
             tests.
@@ -257,8 +269,9 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
     async def ready(self) -> None:
         """Check that the API is reachable, the key is accepted and the
         bound model can serve ``generateContent``. It fetches the model's
-        record, then counts the tokens of a one-word prompt, which a
-        retired model refuses. Neither request bills tokens.
+        record, then counts the tokens of a one-word prompt when the record
+        lists token counting, which a retired model refuses. Neither request
+        bills tokens.
 
         Gemini answers a rejected key with HTTP 400, which raises
         :class:`ProviderInvalidRequest` rather than
@@ -269,6 +282,7 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
             ProviderAuthentication: The key may not use this model.
             ProviderInvalidModel: The model does not exist, cannot serve
                 ``generateContent``, or is retired.
+            ProviderRateLimit: The API throttled the check.
             ProviderUnavailable: The API could not be reached.
             ProviderInvalidResponse: The reply was not a model record.
         """
@@ -289,8 +303,12 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
         # generateContent, and a retired one keeps both in its record while
         # refusing countTokens as it refuses generateContent.
         methods = record.get("supportedGenerationMethods")
-        if isinstance(methods, list) and "generateContent" not in cast("list[Any]", methods):
-            raise ProviderInvalidModel(f"{self.model} does not support generateContent")
+        if isinstance(methods, list):
+            listed = cast("list[Any]", methods)
+            if "generateContent" not in listed:
+                raise ProviderInvalidModel(f"{self.model} does not support generateContent")
+            if "countTokens" not in listed:
+                return
         await self._probe("POST", f"{path}:countTokens", json=_COUNT_TOKENS_PROBE)
 
     async def _probe(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
@@ -451,12 +469,14 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
 
 def _validate_base_url(base_url: str) -> str:
     normalized = base_url.rstrip("/")
-    path = urlparse(normalized).path
-    if _VERSION_SEGMENT.search(path):
+    parsed = urlparse(normalized)
+    if _VERSION_SEGMENT.search(parsed.path):
+        # Without any user:password the URL carries.
+        shown = parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl()
         raise ValueError(
-            f"GeminiProvider base_url must not include an API version such as '{_API_PREFIX}'; the "
-            f"provider appends '{_API_PREFIX}/models/...' itself. Pass the host root instead. "
-            f"Got: {base_url!r}"
+            f"GeminiProvider base_url must not end in an API version such as '{_API_PREFIX}'; the "
+            f"provider appends '{_API_PREFIX}/models/...' itself. Pass the host or gateway root "
+            f"instead. Got: {shown!r}"
         )
     return normalized
 
@@ -522,10 +542,13 @@ def _user_block_to_part(block: ContentBlock) -> dict[str, Any] | None:
     return {"fileData": file_data}
 
 
-# §8.3.1.1: a URL image's mimeType is inferred from the URL's file extension;
-# §3.1.2 ignores a URL source's media_type. A URL with no known image extension,
-# or one that does not parse, goes without a mimeType and Gemini decides.
+# §8.3.1.1: a URL image's mimeType is inferred from the URL, from a data: URL's
+# header or else the file extension; §3.1.2 ignores a URL source's media_type. A
+# URL with neither, or one that does not parse, goes without a mimeType and
+# Gemini decides.
 def _infer_mime_type(url: str) -> str | None:
+    if url[:5].lower() == "data:":
+        return url[5:].partition(",")[0].partition(";")[0].strip().lower() or None
     try:
         path = urlparse(url).path
     except ValueError:
@@ -695,7 +718,9 @@ def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
     error_raw = body.get("error")
     error = cast("dict[str, Any]", error_raw) if isinstance(error_raw, dict) else {}
     message_raw = error.get("message")
-    reason = message_raw if isinstance(message_raw, str) else f"HTTP {status}"
+    reason = (
+        _API_KEY_TEXT.sub("[redacted]", message_raw) if isinstance(message_raw, str) else f"HTTP {status}"
+    )
     error_status = error.get("status")
     # §8.3.3 puts error.status in Response.raw, and a failed call has none, so
     # the message carries it.
@@ -703,13 +728,9 @@ def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
 
     # §8.3.3 *Precedence*: a 400 or 403 rejecting a content part comes first,
     # whatever its status. A request with no media part has none to reject.
-    if status in (400, 403) and _sent_media(resp) and _looks_like_content_rejection(reason):
-        return ProviderUnsupportedContentBlock(
-            message,
-            # An image is the only non-text part the mapping sends.
-            block_type=_extract_rejected_block_type(None, reason) or "image",
-            reason=reason,
-        )
+    if status in (400, 403) and _looks_like_content_rejection(reason) and _sent_media(resp):
+        # An image is the only non-text part the mapping sends.
+        return ProviderUnsupportedContentBlock(message, block_type="image", reason=reason)
     category = _CATEGORY_BY_CODE.get(status)
     if category is None and isinstance(error_status, str):
         category = _CATEGORY_BY_STATUS.get(error_status)
@@ -718,25 +739,9 @@ def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
     return _ERROR_CLASSES[category or "provider_unavailable"](message)
 
 
-# §8.3.3: the detection rule for a part the model rejected is
-# implementation-defined. Gemini reports an unsupported image type as a 400
-# naming it ("Unsupported MIME type: image/tiff"), and a fileUri the key cannot
-# read as a 403 ("You do not have permission to access the File ... or it may
-# not exist").
 def _looks_like_content_rejection(message: str) -> bool:
     lower = message.lower()
-    names_media = any(word in lower for word in ("image", "file", "inline data", "media"))
-    rejected = any(
-        phrase in lower
-        for phrase in (
-            "not supported",
-            "unsupported",
-            "does not support",
-            "permission to access",
-            "may not exist",
-        )
-    )
-    return names_media and rejected
+    return any(phrase in lower for phrase in _CONTENT_REJECTIONS)
 
 
 def _sent_media(resp: httpx.Response) -> bool:

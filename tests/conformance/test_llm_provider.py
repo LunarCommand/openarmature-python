@@ -503,6 +503,31 @@ def _sent_path(request: httpx.Request) -> str:
     return request.url.raw_path.split(b"?", 1)[0].decode("ascii")
 
 
+async def test_the_sent_path_keeps_the_models_percent_encoding() -> None:
+    # No fixture model needs encoding, so this is the check that fails if
+    # _sent_path compares the decoded path with the encoded _request_path.
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        reply = {
+            "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 1, "candidatesTokenCount": 1, "totalTokenCount": 2},
+        }
+        return httpx.Response(200, json=reply)
+
+    provider = GeminiProvider(
+        model="gemini 3:x", base_url="http://test", transport=httpx.MockTransport(handler)
+    )
+    try:
+        await provider.complete([UserMessage(content="hi")])
+    finally:
+        await provider.aclose()
+    [request] = sent
+    expected = "/v1beta/models/gemini%203%3Ax:generateContent"
+    assert _sent_path(request) == provider._request_path == expected  # pyright: ignore[reportPrivateUsage]
+
+
 def _sent_body(request: httpx.Request, *, model_in_path: bool) -> dict[str, Any]:
     body = request_body(request)
     if not model_in_path:
