@@ -738,8 +738,12 @@ else:
 ```
 
 `OpenAIProvider` never returns thinking blocks, so its replies are
-always strings. `AnthropicProvider` always returns a list, even for a
-text-only reply; see [Anthropic](../model-providers/anthropic.md).
+always strings. `AnthropicProvider` and `GeminiProvider` return a list
+whenever the reply holds any block (text, reasoning or a signed part),
+even a text-only reply, and `""` when it holds none, as for a reply
+that only calls tools without reasoning; see
+[Anthropic](../model-providers/anthropic.md) and
+[Gemini](../model-providers/gemini.md).
 
 To continue the conversation, append the assistant message as you
 received it. The provider that issued the blocks checks them on the
@@ -751,6 +755,11 @@ blocks as one string, joined without separators. A message holding
 only reasoning, with no text and no tool calls, would go out empty, so
 the call raises `ProviderInvalidRequest` before sending; decide what
 that turn should say and replace it in the history you send.
+
+Keep a conversation that holds signed reasoning with one provider, as
+between Anthropic and Gemini, which both sign reasoning. A signature does
+not record which provider issued it, so the other provider receives it
+as its own and is likely to reject it.
 
 A `TextBlock` can carry a `signature` too, when a provider attaches one
 to a text part, and a signed block may have empty text. Treat both like
@@ -1010,6 +1019,13 @@ value equal to it is a no-op, and a different one is rejected. On any
 other call an extras `cache_control` is sent as written, and it does not
 count toward the four-breakpoint check.
 
+### On `GeminiProvider`
+
+Gemini caches long prompts on its own and has no request field for it,
+so `GeminiProvider` sends nothing for `prompt_cache` or for a marker, and
+the call goes out as it would without them. A malformed setting is still
+rejected. A cache hit shows as `Usage.cached_tokens`.
+
 ## Errors at the LLM boundary
 
 Every provider call can fail. The
@@ -1071,7 +1087,8 @@ classifier won't do this for them.
 ## Where to next
 
 - [Model Providers](../model-providers/index.md) for the provider
-  contract, the shipped `OpenAIProvider` and `AnthropicProvider`, and
+  contract, the shipped `OpenAIProvider`, `AnthropicProvider` and
+  `GeminiProvider`, and
   the canonical error categories.
 - [Authoring a Provider](../model-providers/authoring.md) for writing
   a provider against a wire format no shipped provider covers

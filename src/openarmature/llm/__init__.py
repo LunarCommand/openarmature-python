@@ -5,8 +5,8 @@
 
 Public surface: typed ``Message`` / ``Tool`` / ``Response``, the
 ``Provider`` Protocol, the canonical error categories, an
-OpenAI-compatible provider and an Anthropic Messages provider. Users
-write::
+OpenAI-compatible provider, an Anthropic Messages provider and a Gemini
+provider. Users write::
 
     from openarmature.llm import (
         AssistantMessage,
@@ -79,7 +79,13 @@ from .provider import (
     validate_tool_choice,
     validate_tools,
 )
-from .providers import AnthropicProvider, OpenAIProvider, classify_http_error, parse_retry_after
+from .providers import (
+    AnthropicProvider,
+    GeminiProvider,
+    OpenAIProvider,
+    classify_http_error,
+    parse_retry_after,
+)
 from .response import FinishReason, ParsedValue, PromptCache, Response, RuntimeConfig, Usage
 
 if TYPE_CHECKING:
@@ -108,6 +114,7 @@ __all__ = [
     "ContentBlock",
     "FinishReason",
     "ForceTool",
+    "GeminiProvider",
     "ImageBlock",
     "ImageSource",
     "ImageSourceInline",
