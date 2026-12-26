@@ -72,7 +72,8 @@ from ..response import FinishReason, Response, RuntimeConfig, Usage, empty_conte
 from ._base import _ProviderBase, _StructuredPlan
 from ._common import _canonicalize_dict_keys, parse_retry_after
 
-_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
+_GOOGLE_HOST = "generativelanguage.googleapis.com"
+_DEFAULT_BASE_URL = f"https://{_GOOGLE_HOST}"
 _API_PREFIX = "/v1beta"
 
 # The one-word prompt whose tokens ready() counts. countTokens is not billed.
@@ -164,9 +165,12 @@ _IMAGE_TYPES: dict[str, str] = {
     ".tiff": "image/tiff",
 }
 
-# An API version at the end of a base_url, which the provider adds itself. A
-# version segment earlier in the path belongs to a gateway's own routing.
-_VERSION_SEGMENT = re.compile(r"/v1(?:alpha|beta)?(?:/models)?$")
+# An API version in a base_url, which the provider adds itself. On another host
+# only one at the end counts, since an earlier one belongs to a gateway's own
+# routing. Google's host has no such routing, so any counts there, as in the
+# OpenAI-compatible root "/v1beta/openai".
+_VERSION_AT_END = re.compile(r"/v1(?:alpha|beta)?(?:/models)?$")
+_VERSION_ANYWHERE = re.compile(r"/v1(?:alpha|beta)?(?:/|$)")
 
 # A Google API key, or the key a consumer is named by ("Consumer 'api_key:...'"),
 # either of which an error message can echo.
@@ -470,11 +474,12 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
 def _validate_base_url(base_url: str) -> str:
     normalized = base_url.rstrip("/")
     parsed = urlparse(normalized)
-    if _VERSION_SEGMENT.search(parsed.path):
-        # Without any user:password the URL carries.
-        shown = parsed._replace(netloc=parsed.netloc.rpartition("@")[2]).geturl()
+    version = _VERSION_ANYWHERE if parsed.hostname == _GOOGLE_HOST else _VERSION_AT_END
+    if version.search(parsed.path.rstrip("/")):
+        # A user:password, a query or a fragment can each carry a credential.
+        shown = parsed._replace(netloc=parsed.netloc.rpartition("@")[2], query="", fragment="").geturl()
         raise ValueError(
-            f"GeminiProvider base_url must not end in an API version such as '{_API_PREFIX}'; the "
+            f"GeminiProvider base_url must leave out the API version, such as '{_API_PREFIX}'; the "
             f"provider appends '{_API_PREFIX}/models/...' itself. Pass the host or gateway root "
             f"instead. Got: {shown!r}"
         )
@@ -633,6 +638,7 @@ def _wire_to_assistant_message(parts: list[Any]) -> AssistantMessage:
     # redacted-thinking block.
     blocks: list[TextBlock | ThinkingBlock | RedactedThinkingBlock] = []
     tool_calls: list[ToolCall] = []
+    used_ids = _call_ids(parts)
     for raw in parts:
         if not isinstance(raw, dict):
             raise ProviderInvalidResponse("part is not an object")
@@ -642,7 +648,7 @@ def _wire_to_assistant_message(parts: list[Any]) -> AssistantMessage:
             raise ProviderInvalidResponse("part has a thoughtSignature that is not a string")
         signature = signature or None
         if "functionCall" in part:
-            tool_calls.append(_wire_to_tool_call(part["functionCall"], signature, len(tool_calls)))
+            tool_calls.append(_wire_to_tool_call(part["functionCall"], signature, len(tool_calls), used_ids))
         elif "text" in part:
             text = part["text"]
             if not isinstance(text, str):
@@ -656,7 +662,18 @@ def _wire_to_assistant_message(parts: list[Any]) -> AssistantMessage:
     return AssistantMessage(content=blocks or "", tool_calls=tool_calls or None)
 
 
-def _wire_to_tool_call(raw: Any, signature: str | None, index: int) -> ToolCall:
+# The ids a reply sets on its own calls, which a generated id must not repeat.
+def _call_ids(parts: list[Any]) -> set[str]:
+    ids: set[str] = set()
+    for part in parts:
+        call = cast("dict[str, Any]", part).get("functionCall") if isinstance(part, dict) else None
+        call_id = cast("dict[str, Any]", call).get("id") if isinstance(call, dict) else None
+        if isinstance(call_id, str):
+            ids.add(call_id)
+    return ids
+
+
+def _wire_to_tool_call(raw: Any, signature: str | None, index: int, used_ids: set[str]) -> ToolCall:
     if not isinstance(raw, dict):
         raise ProviderInvalidResponse("functionCall is not an object")
     call = cast("dict[str, Any]", raw)
@@ -667,7 +684,9 @@ def _wire_to_tool_call(raw: Any, signature: str | None, index: int) -> ToolCall:
     if call_id is None:
         # §3 requires an id on every tool call. Gemini's is optional on the wire,
         # so a call that arrives without one gets an id unique within the message.
-        call_id = f"call_{index}"
+        while (call_id := f"call_{index}") in used_ids:
+            index += 1
+        used_ids.add(call_id)
     elif not isinstance(call_id, str):
         raise ProviderInvalidResponse("functionCall.id is not a string")
     # A call to a function with no parameters may arrive without args. §3 allows

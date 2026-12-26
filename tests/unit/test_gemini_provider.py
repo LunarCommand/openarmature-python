@@ -111,6 +111,10 @@ def test_the_key_must_be_a_secret_str() -> None:
         "https://gw.example/gemini/v1beta/models",
         "https://generativelanguage.googleapis.com/v1",
         "https://generativelanguage.googleapis.com/v1alpha/",
+        # Google's OpenAI-compatible root, and a model's own URL.
+        "https://generativelanguage.googleapis.com/v1beta/openai/",
+        "https://generativelanguage.googleapis.com/v1beta/models/gemini-test",
+        "https://gw.example/gemini/v1beta/?region=moon",
     ],
 )
 def test_a_base_url_carrying_an_api_version_is_rejected(base_url: str) -> None:
@@ -148,11 +152,19 @@ async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
     ]
 
 
-def test_a_rejected_base_url_is_echoed_without_its_credentials() -> None:
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://moonbase:hunter2@gw.example/v1beta",
+        "https://gw.example/v1beta?key=hunter2",
+        "https://gw.example/v1beta#hunter2",
+    ],
+)
+def test_a_rejected_base_url_is_echoed_without_its_credentials(base_url: str) -> None:
     with pytest.raises(ValueError, match="API version") as info:
-        GeminiProvider(model="m", base_url="https://moonbase:hunter2@gw.example/v1beta")
+        GeminiProvider(model="m", base_url=base_url)
     assert "hunter2" not in str(info.value)
-    assert "https://gw.example/v1beta" in str(info.value)
+    assert "Got: 'https://gw.example/v1beta'" in str(info.value)
 
 
 @pytest.mark.parametrize("model", ["", "models/gemini-test", "tunedModels/x"])
@@ -654,6 +666,23 @@ async def test_function_calls_without_ids_get_ids_unique_in_the_message() -> Non
     )
     response = await _complete(_provider([], body=body), [UserMessage(content="hi")])
     assert [call.id for call in response.message.tool_calls] == ["call_0", "call_1"]
+
+
+@pytest.mark.parametrize(
+    ("wire_ids", "expected"),
+    [
+        ([None, "call_0"], ["call_1", "call_0"]),
+        (["call_1", None], ["call_1", "call_2"]),
+        # The second generated id must also skip the first one.
+        ([None, None, "call_0"], ["call_1", "call_2", "call_0"]),
+    ],
+)
+async def test_a_generated_id_skips_the_ids_the_reply_sets(
+    wire_ids: list[str | None], expected: list[str]
+) -> None:
+    body = _reply(*({"functionCall": {"name": "survey", "id": wire_id}} for wire_id in wire_ids))
+    response = await _complete(_provider([], body=body), [UserMessage(content="hi")])
+    assert [call.id for call in response.message.tool_calls] == expected
 
 
 async def test_a_function_call_without_args_has_empty_arguments() -> None:
