@@ -84,6 +84,11 @@ class ToolCall(BaseModel):
     ``id`` is an opaque correlator within a single message list. A
     provider-supplied id is kept verbatim, never rewritten or
     normalized.
+
+    ``signature`` is the provider's opaque reasoning-continuity token on a
+    tool call it returned, or ``None``. Gemini attaches one. Send it back
+    unchanged to the same provider; never construct or change it. Another
+    provider's mapping drops it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -95,6 +100,11 @@ class ToolCall(BaseModel):
     # ``finish_reason: "error"``, MAY be ``null`` if the implementation
     # could not parse the provider's bytes as JSON.
     arguments: dict[str, Any] | None
+    signature: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_signature(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        return _without_unset(handler(self), self, "signature")
 
 
 class Tool(BaseModel):
@@ -293,10 +303,8 @@ class ImageBlock(BaseModel):
         type: The discriminator literal ``"image"``.
         source: One of ``ImageSourceURL`` or ``ImageSourceInline``.
         media_type: IANA media type. Required when source is inline.
-            Permitted but redundant when source is a URL (the URL
-            payload carries the content-type); the OpenAI wire path
-            does not send it for URL sources, but another provider
-            may use it as a hint. Every provider accepts
+            Permitted but ignored when source is a URL; the provider
+            works the type out from the URL itself. Every provider accepts
             ``image/png``, ``image/jpeg`` and ``image/webp``, and some
             accept other ``image/*`` types they document support for.
         detail: Image-processing fidelity hint. One of ``"auto"``,
@@ -312,7 +320,7 @@ class ImageBlock(BaseModel):
     source: ImageSource
     # llm-provider §3.1.2: providers MUST accept image/png, image/jpeg and
     # image/webp, and MAY accept other image/* types; a URL source's
-    # media_type MAY be consumed as a hint.
+    # media_type is ignored.
     media_type: str | None = None
     detail: Literal["auto", "low", "high"] | None = None
     cache_breakpoint: CacheBreakpoint | None = None

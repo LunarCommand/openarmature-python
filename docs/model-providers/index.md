@@ -2,8 +2,8 @@
 
 A **Provider** is the seam between OpenArmature's graph engine and
 any LLM backend (OpenAI's hosted API, an Anthropic Messages
-endpoint, a local vLLM / LM Studio / llama.cpp server, or an
-internal gateway). The engine doesn't know about LLMs; nodes call
+endpoint, the Google Gemini API, a local vLLM / LM Studio / llama.cpp
+server, or an internal gateway). The engine doesn't know about LLMs; nodes call
 providers, providers do the wire work.
 
 ## What ships
@@ -15,6 +15,10 @@ providers, providers do the wire work.
 - **`AnthropicProvider`**: implements the Anthropic Messages API
   (`POST /v1/messages`), with thinking blocks passed through for
   extended-thinking conversations. See [Anthropic](anthropic.md).
+- **`GeminiProvider`**: implements the Google Gemini API's
+  `generateContent` method, with thought signatures kept in place so a
+  tool-calling conversation can continue. Structured output is not
+  implemented yet. See [Gemini](gemini.md).
 
 For other wire formats (Bedrock, gateways with custom shapes), write
 your own. See [Authoring a Provider](authoring.md).
@@ -95,7 +99,7 @@ is created, and so does an empty key on `OpenAIProvider`. httpx would
 reject a key with a line break, NUL or trailing whitespace and print it
 in its error, and the rest are almost always a mistake in how the key
 was loaded. `OpenAIProvider` takes the key as a `str` and raises
-`TypeError` for anything else; `AnthropicProvider` takes a `SecretStr`.
+`TypeError` for anything else; `AnthropicProvider` and `GeminiProvider` take a `SecretStr`.
 Neither message includes the key.
 
 `OpenAIProvider` detects unsupported-content-block rejections via
@@ -224,6 +228,9 @@ nodes call it inside their bodies.
 - **[Anthropic](anthropic.md)**: what differs on the Anthropic
   Messages API: required `max_tokens`, block-list replies, extended
   thinking, and what is not supported yet.
+- **[Gemini](gemini.md)**: what differs on the Google Gemini API:
+  block-list replies, thought signatures, `generationConfig`, and what
+  is not supported yet.
 - **[Self-hosted vLLM](vllm.md)**: configure `OpenAIProvider` to
   talk to a self-hosted vLLM server. Covers the base-URL contract,
   the legacy-server fallback flag, the `gen_ai.system` override,

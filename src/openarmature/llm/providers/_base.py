@@ -16,6 +16,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar, cast
+from urllib.parse import quote
 
 import httpx
 from pydantic import BaseModel
@@ -90,7 +91,9 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
     implements the abstract methods.
     """
 
-    # The endpoint path ``complete()`` posts to, relative to the client's base URL.
+    # The endpoint path ``complete()`` posts to, relative to the client's base
+    # URL. A ``{model}`` in it stands for the bound model, percent-encoded, for
+    # a wire format whose path names the model.
     _completions_path: ClassVar[str]
     # The logger the shared code's warnings go to. Fixed per mapping, so a
     # caller's subclass still logs under ``openarmature``.
@@ -116,6 +119,15 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
     @property
     def _log(self) -> logging.Logger:
         return logging.getLogger(self._logger_name)
+
+    @property
+    def _request_path(self) -> str:
+        return self._completions_path.replace("{model}", quote(self.model, safe=""))
+
+    # The RuntimeConfig field a managed wire key realizes, named in the
+    # per-attempt collision hint. The default names the key itself.
+    def _declared_field_for(self, wire_key: str) -> str:
+        return wire_key
 
     async def aclose(self) -> None:
         """Close the underlying HTTP client. Optional; async clients
@@ -311,17 +323,19 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
                     # explain, and the mapping's message already names both values.
                     if inherited_extras is None:
                         return None
+                    field = self._declared_field_for(key)
                     if key in inherited_extras:
+                        declares = "the field" if field == key else f"the field {field!r}"
                         return (
                             "this attempt merges the base config with a per-attempt "
                             f"override, and {key!r} was inherited from the base's extras "
-                            "while the override declares the field; set it in the channel "
+                            f"while the override declares {declares}; set it in the channel "
                             "the base used"
                         )
-                    return (
-                        f"the per-attempt override sets {key!r} as a declared field and as "
-                        "an extras key; remove one"
-                    )
+                    # The key came from the override's extras. The field may be
+                    # the base's or the override's, so the hint does not say which.
+                    target = "the declared field" if field == key else f"the declared field {field!r}"
+                    return f"the per-attempt override's extras key {key!r} collides with {target}; remove one"
 
                 nonlocal reported, stop_sent
                 # graph-engine §6: a retry rejected before sending reports the
@@ -977,8 +991,9 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         """Wire-call helper: separated from ``complete()`` so the
         LLM-provider span hook in ``complete()`` can wrap success and
         failure paths uniformly."""
+        path = self._request_path
         try:
-            resp = await self._client.post(self._completions_path, json=body)
+            resp = await self._client.post(path, json=body)
         except httpx.HTTPError as exc:
             raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
 
@@ -988,9 +1003,9 @@ class _ProviderBase[PlanT: _StructuredPlan](ABC):
         try:
             payload_raw = resp.json()
         except ValueError as exc:
-            raise ProviderInvalidResponse(f"POST {self._completions_path} returned non-JSON body") from exc
+            raise ProviderInvalidResponse(f"POST {path} returned non-JSON body") from exc
         if not isinstance(payload_raw, dict):
-            raise ProviderInvalidResponse(f"POST {self._completions_path} returned a non-object body")
+            raise ProviderInvalidResponse(f"POST {path} returned a non-object body")
         return self._parse_response(cast("dict[str, Any]", payload_raw), schema_dict, schema_class, plan=plan)
 
 

@@ -669,17 +669,21 @@ NODE_MAPPING_ALIASES: dict[str, str] = {
 # a new unread key fails, and an entry that stops being unread -- because the key
 # was wired, or the fixture stopped running -- fails until it is removed.
 KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
-    # llm-provider: only the streamed cases of 078, 083, 086 and 111 declare
-    # these, and they wait for streaming (proposal 0062).
+    # llm-provider: only the streamed cases of 078, 083, 086, 092, 097 and 111
+    # declare these, and they wait for streaming (proposal 0062).
     ("call", "stream"): (
         "078-managed-anthropic-stream-reject",
         "083-openai-refusal-finish-reason",
         "086-anthropic-stream-thinking",
+        "092-gemini-stream-thought-and-signed-parts",
+        "097-gemini-unmodeled-part",
         "111-anthropic-cache-usage",
     ),
     ("expected", "token_events"): (
         "078-managed-anthropic-stream-reject",
         "086-anthropic-stream-thinking",
+        "092-gemini-stream-thought-and-signed-parts",
+        "097-gemini-unmodeled-part",
     ),
     # pipeline-utilities: the fixture expects the recovered node's event to carry
     # post_state, which graph-engine section 6 dispatch timing and fixture 061 do
@@ -708,6 +712,7 @@ KNOWN_UNREAD_NESTED: dict[tuple[str, str], tuple[str, ...]] = {
         "075-managed-declared-scalar-collision",
         "076-managed-declared-stop-merge",
         "079-managed-anthropic-stop-merge",
+        "080-managed-gemini-stop-merge",
         "081-managed-declared-stop-malformed",
     ),
     # observability: 035 and 036 run only in the Langfuse runner, which checks the
