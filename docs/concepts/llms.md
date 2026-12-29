@@ -739,9 +739,10 @@ else:
 
 `OpenAIProvider` never returns thinking blocks, so its replies are
 always strings. `AnthropicProvider` and `GeminiProvider` return a list
-whenever the reply holds any block (text, reasoning or a signed part),
-even a text-only reply, and `""` when it holds none, as for a reply
-that only calls tools without reasoning; see
+whenever the reply holds any block (text, reasoning or a signed text
+part), even a text-only reply, and `""` when it holds none, as for a
+reply that only calls tools and returns no reasoning. Gemini returns
+reasoning only with thought summaries turned on; see
 [Anthropic](../model-providers/anthropic.md) and
 [Gemini](../model-providers/gemini.md).
 

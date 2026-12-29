@@ -115,6 +115,9 @@ def test_the_key_must_be_a_secret_str() -> None:
         "https://generativelanguage.googleapis.com/v1beta/openai/",
         "https://generativelanguage.googleapis.com/v1beta/models/gemini-test",
         "https://gw.example/gemini/v1beta/?region=moon",
+        # The same two on a gateway.
+        "https://gw.example/gemini/v1beta/openai",
+        "https://gw.example/gemini/v1alpha/models/gemini-test/",
     ],
 )
 def test_a_base_url_carrying_an_api_version_is_rejected(base_url: str) -> None:
@@ -130,6 +133,9 @@ def test_a_base_url_carrying_an_api_version_is_rejected(base_url: str) -> None:
         # A version segment inside a gateway's own route is the gateway's.
         "https://gateway.ai.cloudflare.com/v1/moonbase/gw/google-ai-studio",
         "https://gw.example/api/v1/gemini",
+        # Under "/v1" these are a gateway's own routes, not Gemini's.
+        "https://gw.example/v1/openai",
+        "https://gw.example/v1/models/moonbase",
     ],
 )
 async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
@@ -158,13 +164,20 @@ async def test_a_gateway_path_is_kept_on_every_request(base_url: str) -> None:
         "https://moonbase:hunter2@gw.example/v1beta",
         "https://gw.example/v1beta?key=hunter2",
         "https://gw.example/v1beta#hunter2",
+        "https://gw.example/v1beta;key=hunter2",
+        "https://gw.example/hunter2/v1beta",
+        "https://gw.example/v1beta/models/hunter2",
+        # No scheme, and a password holding a "/": neither parses into a host
+        # and a user:password.
+        "moonbase:hunter2@gw.example/v1beta",
+        "https://moonbase:pass/hunter2@gw.example/v1beta",
     ],
 )
-def test_a_rejected_base_url_is_echoed_without_its_credentials(base_url: str) -> None:
-    with pytest.raises(ValueError, match="API version") as info:
+def test_a_rejected_base_url_is_not_echoed(base_url: str) -> None:
+    with pytest.raises(ValueError, match="this one has '/v1beta'") as info:
         GeminiProvider(model="m", base_url=base_url)
     assert "hunter2" not in str(info.value)
-    assert "Got: 'https://gw.example/v1beta'" in str(info.value)
+    assert "gw.example" not in str(info.value)
 
 
 @pytest.mark.parametrize("model", ["", "models/gemini-test", "tunedModels/x"])
@@ -343,9 +356,17 @@ async def test_ready_rejects_a_model_that_cannot_generate_content() -> None:
         await provider.aclose()
 
 
-async def test_ready_rejects_a_retired_model_that_refuses_count_tokens() -> None:
-    # A retired model's record still lists generateContent.
-    record = {"name": "models/gemini-test", "supportedGenerationMethods": ["generateContent", "countTokens"]}
+@pytest.mark.parametrize(
+    "record",
+    [
+        # A retired model's record still lists generateContent.
+        {"name": "models/gemini-test", "supportedGenerationMethods": ["generateContent", "countTokens"]},
+        # With no list there is nothing to rule the count out.
+        {"name": "models/gemini-test"},
+    ],
+    ids=["listed", "no-list"],
+)
+async def test_ready_rejects_a_retired_model_that_refuses_count_tokens(record: dict[str, Any]) -> None:
     provider = _ready_provider(record, count_status=404)
     try:
         with pytest.raises(ProviderInvalidModel):
@@ -851,6 +872,24 @@ async def test_an_error_row(status: int, error: dict[str, Any], category: type[E
             ProviderUnsupportedContentBlock,
         ),
         (
+            400,
+            {
+                "message": "Referencing Google Cloud Storage files directly is not supported. Register "
+                "them using FileService.RegisterFile first.",
+                "status": "INVALID_ARGUMENT",
+            },
+            ProviderUnsupportedContentBlock,
+        ),
+        # An older wording, reported by callers rather than seen on the live API.
+        (
+            400,
+            {
+                "message": "Invalid or unsupported file uri: gs://moonbase/far-side.png",
+                "status": "INVALID_ARGUMENT",
+            },
+            ProviderUnsupportedContentBlock,
+        ),
+        (
             403,
             {
                 "message": "You do not have permission to access the File abc123 or it may not exist.",
@@ -907,25 +946,61 @@ async def test_the_error_status_is_in_the_message() -> None:
     assert str(info.value) == "User location is not supported (FAILED_PRECONDITION)"
 
 
-# A Google-shaped key built at runtime, so no key-shaped literal sits in the source.
+# Google-shaped keys built at runtime, so no key-shaped literal sits in the source.
 _GOOGLE_KEY = "AIza" + "0" * 35
+_NEW_GOOGLE_KEY = "AQ." + "0" * 50
 
 
 @pytest.mark.parametrize(
     ("message", "shown"),
     [
         (
-            f"Permission denied: Consumer 'api_key:{_KEY}' has been suspended.",
+            "Permission denied: Consumer 'api_key:a-gateways-key' has been suspended.",
             "Permission denied: Consumer 'api_key:[redacted]' has been suspended.",
         ),
         (f"API key {_GOOGLE_KEY} has been suspended.", "API key [redacted] has been suspended."),
+        (f"API key {_NEW_GOOGLE_KEY} has been suspended.", "API key [redacted] has been suspended."),
+        # The provider's own key, in no format the patterns know.
+        (f"API key {_KEY} has been suspended.", "API key [redacted] has been suspended."),
+        ("See https://example.com/FAQ." + "a" * 30, "See https://example.com/FAQ." + "a" * 30),
     ],
 )
 async def test_a_key_in_an_error_message_is_redacted(message: str, shown: str) -> None:
     body = {"error": {"code": 403, "message": message, "status": "PERMISSION_DENIED"}}
+    provider = _provider([], status=403, body=body)
+    with pytest.raises(ProviderAuthentication) as from_ready:
+        await provider.ready()
+    with pytest.raises(ProviderAuthentication) as from_complete:
+        await _complete(provider, [UserMessage(content="hi")])
+    assert str(from_ready.value) == str(from_complete.value) == f"{shown} (PERMISSION_DENIED)"
+
+
+@pytest.mark.parametrize("api_key", [None, SecretStr("")])
+async def test_an_error_message_is_unchanged_without_a_key(api_key: SecretStr | None) -> None:
+    # Fails if an empty key is replaced, which would put the marker between
+    # every character.
+    body = {"error": {"code": 403, "message": "denied", "status": "PERMISSION_DENIED"}}
+    with pytest.raises(ProviderAuthentication) as info:
+        await _complete(_provider([], status=403, body=body, api_key=api_key), [UserMessage(content="hi")])
+    assert str(info.value) == "denied (PERMISSION_DENIED)"
+
+
+async def test_a_key_inside_the_rejection_wording_does_not_hide_the_rejection() -> None:
+    # Fails if the content-part check reads the message after redaction.
+    image = ImageBlock(source=ImageSourceURL(url="https://example.com/far-side.tiff"))
+    body = {"error": {"code": 400, "message": _OCTET_STREAM_REJECTED, "status": "INVALID_ARGUMENT"}}
+    provider = _provider([], status=400, body=body, api_key=SecretStr("mime"))
+    with pytest.raises(ProviderUnsupportedContentBlock) as info:
+        await _complete(provider, [UserMessage(content=[TextBlock(text="Describe it."), image])])
+    assert "mime" not in (info.value.reason or "")
+    assert "mime" not in str(info.value)
+
+
+async def test_a_key_in_the_error_status_is_redacted() -> None:
+    body = {"error": {"code": 403, "message": "denied", "status": f"BAD {_KEY}"}}
     with pytest.raises(ProviderAuthentication) as info:
         await _complete(_provider([], status=403, body=body), [UserMessage(content="hi")])
-    assert str(info.value) == f"{shown} (PERMISSION_DENIED)"
+    assert str(info.value) == "denied (BAD [redacted])"
 
 
 async def test_an_error_without_a_json_body_maps_by_its_code() -> None:

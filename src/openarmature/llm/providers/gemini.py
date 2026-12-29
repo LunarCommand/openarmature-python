@@ -16,10 +16,11 @@ the block or tool call it arrived with, so passing the reply back as history
 returns every signature in place, as Gemini requires.
 
 A response's ``message.content`` is a list of blocks, or ``""`` when the reply
-has no text, thought summary or signed part, as for a reply that only calls
-tools or one cut short with nothing left. Sampling settings go
-under ``generationConfig``, and so do ``RuntimeConfig.extras``. Gemini caches
-on its own, so ``prompt_cache`` and cache breakpoints send nothing.
+has no text, thought summary or signed text part, as for a reply that only
+calls tools or one cut short with nothing left. A function call's signature is
+on ``ToolCall.signature``. Sampling settings go under ``generationConfig``, and
+so do ``RuntimeConfig.extras``. Gemini caches on its own, so ``prompt_cache``
+and cache breakpoints send nothing.
 
 A call with ``response_schema`` raises :class:`ProviderInvalidRequest` before
 sending, since structured output is not implemented yet.
@@ -167,20 +168,29 @@ _IMAGE_TYPES: dict[str, str] = {
 
 # An API version in a base_url, which the provider adds itself. On another host
 # only one at the end counts, since an earlier one belongs to a gateway's own
-# routing. Google's host has no such routing, so any counts there, as in the
-# OpenAI-compatible root "/v1beta/openai".
-_VERSION_AT_END = re.compile(r"/v1(?:alpha|beta)?(?:/models)?$")
+# routing. A URL that ends in Gemini's own "/v1beta/openai" or
+# "/v1beta/models/<id>" counts as ending in one; the same endings under "/v1"
+# may be a gateway's. Google's host has no such routing, so any counts there.
+_VERSION_AT_END = re.compile(r"/v1(?:(?:alpha|beta)?(?:/models)?|(?:alpha|beta)/(?:openai|models/[^/]+))$")
 _VERSION_ANYWHERE = re.compile(r"/v1(?:alpha|beta)?(?:/|$)")
 
-# A Google API key, or the key a consumer is named by ("Consumer 'api_key:...'"),
-# either of which an error message can echo.
-_API_KEY_TEXT = re.compile(r"(?<=api_key:)[^\s'\"]+|AIza[0-9A-Za-z_-]{35}")
+# Key text an error message can echo besides the provider's own key, such as one
+# a gateway adds: a Google API key in either format, or the key a consumer is
+# named by ("Consumer 'api_key:...'").
+_API_KEY_TEXT = re.compile(
+    r"(?<=api_key:)[^\s'\"]+|AIza[0-9A-Za-z_-]{35}|(?<![0-9A-Za-z])AQ\.[0-9A-Za-z_-]{20,}"
+)
 
 # §8.3.3: the detection rule for a rejected content part is implementation-
 # defined. These are Gemini's messages for one: a part's MIME type it does not
-# take, a fileUri scheme it does not take (data: and ftp: among them), and a
-# fileUri the key cannot read.
-_CONTENT_REJECTIONS = ("unsupported mime type", "unsupported file uri type", "permission to access the file")
+# take, a fileUri scheme it does not take (data: and ftp: among them), a gs://
+# fileUri, and a fileUri the key cannot read.
+_CONTENT_REJECTIONS = (
+    "unsupported mime type",
+    "unsupported file uri",
+    "referencing google cloud storage files directly is not supported",
+    "permission to access the file",
+)
 
 # A google.rpc.RetryInfo delay, such as "13s" or "0.5s".
 _RETRY_DELAY = re.compile(r"(\d+(?:\.\d+)?)s")
@@ -216,8 +226,9 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
             request path.
         api_key: The Gemini API key, sent in the ``x-goog-api-key`` header.
             ``None`` sends no key, for a gateway that adds its own.
-        base_url: The API host root, or a gateway's root, without an API
-            version such as ``/v1beta`` at the end. Defaults to
+        base_url: The API host root, or a gateway's root. It must not end in
+            an API version such as ``/v1beta``, nor in ``/v1beta/openai`` or
+            ``/v1beta/models/<id>``. Defaults to
             ``https://generativelanguage.googleapis.com``.
         transport: An httpx transport to use instead of the network, for
             tests.
@@ -260,6 +271,7 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
             )
         self.base_url = _validate_base_url(base_url)
         self.model = model
+        self._api_key = api_key
         self._genai_system = genai_system
         self._populate_caller_metadata = populate_caller_metadata
         self._client: httpx.AsyncClient = httpx.AsyncClient(
@@ -273,9 +285,10 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
     async def ready(self) -> None:
         """Check that the API is reachable, the key is accepted and the
         bound model can serve ``generateContent``. It fetches the model's
-        record, then counts the tokens of a one-word prompt when the record
-        lists token counting, which a retired model refuses. Neither request
-        bills tokens.
+        record, then counts the tokens of a one-word prompt, which a retired
+        model refuses. Neither request bills tokens. A record that lists its
+        methods without ``countTokens`` skips the count, so a retired model
+        with such a record passes.
 
         Gemini answers a rejected key with HTTP 400, which raises
         :class:`ProviderInvalidRequest` rather than
@@ -305,7 +318,9 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
         # llm-provider §5: a successful ready() rules out provider_invalid_model
         # on the next complete(). An embedding model has a record but no
         # generateContent, and a retired one keeps both in its record while
-        # refusing countTokens as it refuses generateContent.
+        # refusing countTokens as it refuses generateContent. A record without
+        # countTokens leaves no unbilled way to tell a retired model from a
+        # working one, and rejecting it would refuse a model that may work.
         methods = record.get("supportedGenerationMethods")
         if isinstance(methods, list):
             listed = cast("list[Any]", methods)
@@ -321,7 +336,7 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
         except httpx.HTTPError as exc:
             raise ProviderUnavailable(str(exc) or type(exc).__name__) from exc
         if resp.status_code != 200:
-            raise _classify_http_error(resp)
+            raise self._classify_http_error(resp)
         return resp
 
     # ------------------------------------------------------------------
@@ -348,7 +363,7 @@ class GeminiProvider(_ProviderBase[_StructuredPlan]):
         return isinstance(stop, list) and len(cast("list[Any]", stop)) > 0
 
     def _classify_http_error(self, resp: httpx.Response) -> LlmProviderError:
-        return _classify_http_error(resp)
+        return _classify_http_error(resp, self._api_key)
 
     def _declared_field_for(self, wire_key: str) -> str:
         return _FIELD_FOR_WIRE.get(wire_key, wire_key)
@@ -475,13 +490,14 @@ def _validate_base_url(base_url: str) -> str:
     normalized = base_url.rstrip("/")
     parsed = urlparse(normalized)
     version = _VERSION_ANYWHERE if parsed.hostname == _GOOGLE_HOST else _VERSION_AT_END
-    if version.search(parsed.path.rstrip("/")):
-        # A user:password, a query or a fragment can each carry a credential.
-        shown = parsed._replace(netloc=parsed.netloc.rpartition("@")[2], query="", fragment="").geturl()
+    found = version.search(parsed.path.rstrip("/"))
+    if found is not None:
+        # Only the version is named. A URL can carry a credential anywhere, and a
+        # malformed one does not parse into parts that could be left out.
+        segment = found.group().split("/")[1]
         raise ValueError(
-            f"GeminiProvider base_url must leave out the API version, such as '{_API_PREFIX}'; the "
-            f"provider appends '{_API_PREFIX}/models/...' itself. Pass the host or gateway root "
-            f"instead. Got: {shown!r}"
+            f"GeminiProvider base_url must leave out the API version, and this one has '/{segment}'. The "
+            f"provider appends '{_API_PREFIX}/models/...' itself, so pass the host or gateway root instead."
         )
     return normalized
 
@@ -727,7 +743,7 @@ def _wire_to_usage(wire: Any) -> Usage:
 # ---------------------------------------------------------------------------
 
 
-def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
+def _classify_http_error(resp: httpx.Response, api_key: SecretStr | None) -> LlmProviderError:
     status = resp.status_code
     try:
         body_raw = resp.json()
@@ -737,17 +753,18 @@ def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
     error_raw = body.get("error")
     error = cast("dict[str, Any]", error_raw) if isinstance(error_raw, dict) else {}
     message_raw = error.get("message")
-    reason = (
-        _API_KEY_TEXT.sub("[redacted]", message_raw) if isinstance(message_raw, str) else f"HTTP {status}"
-    )
+    raw_reason = message_raw if isinstance(message_raw, str) else f"HTTP {status}"
+    reason = _redact_keys(raw_reason, api_key)
     error_status = error.get("status")
     # §8.3.3 puts error.status in Response.raw, and a failed call has none, so
     # the message carries it.
-    message = f"{reason} ({error_status})" if isinstance(error_status, str) and error_status else reason
+    message = reason
+    if isinstance(error_status, str) and error_status:
+        message = f"{reason} ({_redact_keys(error_status, api_key)})"
 
     # §8.3.3 *Precedence*: a 400 or 403 rejecting a content part comes first,
     # whatever its status. A request with no media part has none to reject.
-    if status in (400, 403) and _looks_like_content_rejection(reason) and _sent_media(resp):
+    if status in (400, 403) and _looks_like_content_rejection(raw_reason) and _sent_media(resp):
         # An image is the only non-text part the mapping sends.
         return ProviderUnsupportedContentBlock(message, block_type="image", reason=reason)
     category = _CATEGORY_BY_CODE.get(status)
@@ -756,6 +773,15 @@ def _classify_http_error(resp: httpx.Response) -> LlmProviderError:
     if category == "provider_rate_limit":
         return ProviderRateLimit(message, retry_after=_retry_after(resp, error))
     return _ERROR_CLASSES[category or "provider_unavailable"](message)
+
+
+# The provider's own key is matched exactly, since a gateway's key has no known
+# format.
+def _redact_keys(text: str, api_key: SecretStr | None) -> str:
+    key = api_key.get_secret_value() if api_key is not None else ""
+    if key:
+        text = text.replace(key, "[redacted]")
+    return _API_KEY_TEXT.sub("[redacted]", text)
 
 
 def _looks_like_content_rejection(message: str) -> bool:

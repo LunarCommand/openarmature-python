@@ -10,7 +10,7 @@ model from ``GEMINI_MODEL`` (default ``gemini-3.5-flash``). The model must be
 one that attaches thought signatures to its function calls.
 
 The thinking and tool tests send a reply back as the next turn's history.
-Gemini checks the thought signature on each function call of the current turn,
+Gemini checks the thought signatures on the current turn's function calls,
 so a mapping that dropped or moved one fails there rather than here.
 """
 
@@ -234,8 +234,16 @@ async def test_an_inline_image_reaches_the_model() -> None:
             source=ImageSourceInline(base64_data=_solid_png((0, 0, 220))),
             media_type="application/octet-stream",
         ),
+        # A Files API file the key cannot read.
+        ImageBlock(
+            source=ImageSourceURL(
+                url="https://generativelanguage.googleapis.com/v1beta/files/doesnotexist123"
+            )
+        ),
+        # A Cloud Storage object named directly rather than registered first.
+        ImageBlock(source=ImageSourceURL(url="gs://openarmature-no-such-bucket/far-side.png")),
     ],
-    ids=["data-url", "octet-stream"],
+    ids=["data-url", "octet-stream", "unreadable-file", "cloud-storage"],
 )
 async def test_a_refused_image_is_an_unsupported_content_block(image: ImageBlock) -> None:
     # The content-part check matches Gemini's own wording for a refused part, so

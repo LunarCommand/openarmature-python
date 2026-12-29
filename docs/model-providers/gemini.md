@@ -52,16 +52,16 @@ locals may still capture the key. A key with surrounding whitespace, a
 control character or a non-ASCII character raises `ValueError` when the
 provider is created, with a message that leaves the key out. `base_url`
 defaults to `https://generativelanguage.googleapis.com`; pass a
-gateway's root to route through one, without an API version such as
-`/v1beta` at the end. A version segment earlier in the gateway's own
-route is fine.
+gateway's root to route through one. It must not end in an API version
+such as `/v1beta`, nor in `/v1beta/openai` or `/v1beta/models/<id>`. A
+version segment earlier in the gateway's own route is fine.
 
 ## What differs from `OpenAIProvider`
 
 **A reply's content is a list of blocks** whenever it holds text, a
-thought summary or a signed part, even a plain text reply, because a
-Gemini reply may hold thought summaries and signed parts beside its
-text. Read the text by walking the blocks:
+thought summary or a signed text part, even a plain text reply, because
+a Gemini reply may hold thought summaries and signed text parts beside
+its text. Read the text by walking the blocks:
 
 ```python
 from openarmature.llm import Response, TextBlock
@@ -76,7 +76,8 @@ def reply_text(response: Response) -> str:
 
 A reply with none of those has `""` as its content instead. The common
 case is a reply that only calls tools, whose calls are in
-`message.tool_calls`. With thought summaries turned on, that same reply
+`message.tool_calls`; a call's signature, when Gemini sends one, is on
+`ToolCall.signature`. With thought summaries turned on, that same reply
 comes back as a list of its `ThinkingBlock`s beside the tool calls, and
 those blocks go back unchanged in the next request. The others have
 nothing to show: a reply cut off at `max_tokens`
@@ -112,7 +113,7 @@ outside the subset. Keep tool schemas to plain types, properties,
 
 A tool call that did not come from Gemini, because another provider made
 it or you built it yourself, has no thought signature, and current
-Gemini models reject a function call from the current turn without one.
+Gemini models reject a current turn whose function calls carry none.
 So a tool loop cannot move to `GeminiProvider` partway through.
 
 **`tool_choice="required"`** becomes Gemini's `ANY` mode, and a
@@ -121,7 +122,9 @@ So a tool loop cannot move to `GeminiProvider` partway through.
 
 **Images** go out as `inlineData` for an inline source and `fileData`
 for a URL. A URL image's `mimeType` comes from the URL's file extension,
-such as `.png` or `.jpg`; a URL without one goes without a `mimeType`.
+such as `.png` or `.jpg`, or from the header of a `data:` URL; a URL
+with neither, or with an extension the provider does not know, such as
+`.svg`, goes without a `mimeType`.
 `media_type` is ignored for a URL source, as it is on every provider.
 The `detail` hint has no Gemini form and is dropped.
 
@@ -132,16 +135,17 @@ allowlist of hosts covers external URLs only: a Files API URI is on
 Gemini's own host and can name any file in the project, so look those up
 from your own record of each user's uploads rather than accepting them
 from a client. A file the key cannot read raises
-`ProviderUnsupportedContentBlock`, and so does a `data:` URL, which
-Gemini refuses in a `fileData` part; send image bytes you hold as an
-inline source instead. A URL Gemini cannot fetch comes back
-as a 404, which raises `ProviderInvalidModel` even though the model is
-fine.
+`ProviderUnsupportedContentBlock`, and so does a `data:` or `gs://` URL,
+which Gemini refuses in a `fileData` part; send image bytes you hold as
+an inline source instead. A URL Gemini cannot fetch can come back as a
+404, which raises `ProviderInvalidModel` even though the model is fine,
+or as a 400, which raises `ProviderInvalidRequest`.
 
 ## Thought signatures
 
 Current Gemini models attach a thought signature to the parts of a
-reply: to each function call, and sometimes to a text part. The
+reply: to a function call, though only to the first of several made in
+parallel, and sometimes to a text part. The
 provider keeps each one on the block or tool call it arrived with, as
 `ToolCall.signature`, `TextBlock.signature` or `ThinkingBlock.signature`,
 and sends it back in place when you append the assistant message
@@ -207,13 +211,15 @@ cache, which you create and then reference, is not supported. See
 ## `ready()`
 
 `ready()` fetches the bound model's record
-(`GET /v1beta/models/{model}`), then, when the record lists
-`countTokens`, counts the tokens of a one-word prompt
-(`POST /v1beta/models/{model}:countTokens`). Together they check
+(`GET /v1beta/models/{model}`), then counts the tokens of a one-word
+prompt (`POST /v1beta/models/{model}:countTokens`), unless the record
+lists the model's methods without `countTokens`. Together they check
 the key and that the model can serve `generateContent`, without billing
-any tokens. A missing model, one whose record lacks `generateContent`
-(an embedding model, say), and one Google has retired all raise
-`ProviderInvalidModel`.
+any tokens. A missing model, one whose record lists its methods without
+`generateContent` (an embedding model, say), and one Google has retired
+all raise `ProviderInvalidModel`. The token count is what finds a
+retired model, so one that skips it passes `ready()` and fails on the
+first `complete()`.
 
 ## Errors
 
@@ -225,8 +231,9 @@ not `ProviderAuthentication`. A key without access to a model raises
 `ProviderAuthentication`. When Gemini's error body carries an
 `error.status`, the message ends with it in parentheses, such as
 `(FAILED_PRECONDITION)`, which tells apart errors that share a
-category. An API key Gemini names in an error message is replaced with
-`[redacted]`. A `429` carries its retry delay on
+category. If the error Gemini or a gateway sends back quotes the
+provider's API key, or text in a Google API key's format, the message
+shows `[redacted]` instead. A `429` carries its retry delay on
 `ProviderRateLimit.retry_after`, read from a `Retry-After` header or
 from the delay Gemini puts in the error's details.
 
